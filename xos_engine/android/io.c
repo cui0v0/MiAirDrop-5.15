@@ -11,6 +11,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -119,6 +120,30 @@ static int open_wlan(struct io_state *state) {
 	return fd;
 }
 
+/*
+ * Android 5.15: Xiaomi Share binds its TLS listener to xos0's IPv6 link-local
+ * address as soon as the interface appears, with only three ~200 ms retries.
+ * The kernel's default DAD leaves that address tentative for about a second,
+ * so bind() fails with EADDRNOTAVAIL and the receive pre-start (passive
+ * AirDrop discovery) aborts. Disable DAD for this internal TAP interface
+ * before it goes up so the link-local address is usable immediately.
+ */
+static void disable_ipv6_dad(const char *ifname) {
+	static const char *const names[] = { "accept_dad", "dad_transmits" };
+	char path[128];
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		snprintf(path, sizeof(path), "/proc/sys/net/ipv6/conf/%s/%s", ifname, names[i]);
+		int fd = open(path, O_WRONLY | O_CLOEXEC);
+		if (fd < 0) {
+			log_warn("tun: cannot open %s (%s)", path, strerror(errno));
+			continue;
+		}
+		if (write(fd, "0\n", 2) != 2)
+			log_warn("tun: cannot disable %s (%s)", path, strerror(errno));
+		close(fd);
+	}
+}
+
 static int open_tun(char *dev, const struct ether_addr *self) {
 	int one = 1, err, s;
 	int fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC);
@@ -136,6 +161,7 @@ static int open_tun(char *dev, const struct ether_addr *self) {
 		return err;
 	}
 	strcpy(dev, ifr.ifr_name);
+	disable_ipv6_dad(dev);
 
 	s = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	ifr.ifr_hwaddr.sa_family = 1; /* ARPHRD_ETHER */

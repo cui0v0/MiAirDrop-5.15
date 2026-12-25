@@ -7,11 +7,12 @@
 ### 亮点
 
 - **完整 AirDrop 互传（小米 ↔ Mac / iPhone）**：S24 官方 `qcacld-3.0` `kiwi_v2` 驱动 + S24 官方 Wonder 固件 `amss20.bin` + 上游 `wonder` 消费者 + 上游 `xos_bridge` / `xos_engine`（内置 AWDL 引擎）。
+- **被动接收（无需手动触发分享）**：上游 LSPosed 模块在「所有人」可见开关（`mishare_switch_status=2`）下自动发送 `AIRDROP_FORCE_START_RECEIVE`。本版在 `xos_engine/android/io.c` 创建 `xos0` 时、接口 UP 之前关闭 IPv6 DAD（`accept_dad=0`、`dad_transmits=0`），解决 Android 5.15 下 `xos0` link-local 地址约 1 秒 `tentative` 导致 `AirDropServer` 3 次绑定重试均 `EADDRNOTAVAIL`、跳过 mDNS 注册与 AWDL 预启动的问题。修复后被动接收在 `xos0` 上成功绑定监听、注册 `_airdrop._tcp` 并响应苹果设备的 `POST /Discover`。
 - **运行时热切换，不动开机固件路径**：开机阶段保持原厂 Wi-Fi；`sys.boot_completed=1` 后由模块停 Wi-Fi、`rmmod` 原厂驱动、用 `mhifix.ko` 释放 `cnss2` 预留的 `fw_mem`、加载 S24 驱动与 Wonder，再发布 XOS Binder。**不依赖 KernelSU preinit**，原厂驱动/固件/INI 文件永不修改。
 - **双 WLAN 加速兼容（单 STA / STA+STA）**：小米「双 WLAN 加速」下同一射频同时存在两个非 MLO STA（`wlan0` 5 GHz + `wlan1` 2.4 GHz）时，S24 原生驱动会以 `STA+STA present, wonder tap is not allowed` 拒绝 Wonder tap。本版在 provider 适配层新增可选模块参数 `wonder_dual_sta`（默认 `0`，不传参时与 S24 原版行为一致），仅放宽“恰好两个非 MLO STA”这一种情况；`>2` 个 STA 仍拒绝，后续并发 / MCC + 跳频检查全部照常生效。**无需关闭「双 WLAN 加速」**，单 STA 场景不受影响。
 - **安全护栏**：首次 `arm` 单次测试；`CRASH_GUARD` 在遗留 `attempted` 时自动 `disable` 回退原厂；受控失败自动恢复原厂驱动并保留实时内核日志。
 - **成功后默认启用**：首次到达 `READY`（写入 `state/last_success`）后，后续每次开机自动启用，无需再手动 `arm`；可通过 `custom.conf` 的 `AUTO_ENABLE_AFTER_SUCCESS=0` 恢复纯单次语义。
-- **面向未来小米 App 更新**：小米侧契约（Wonder 内核 ABI、XOS Binder 服务、`xos_bridge` / `xos_engine`、LSPosed）保持上游原样；版本检查只有下限 `MISHARE_MIN_VERSION_CODE=50404`，无上限。
+- **面向未来小米 App 更新**：小米侧契约（Wonder 内核 ABI、XOS Binder 服务与命令/事件、`xos_bridge`、LSPosed）保持上游原样；`xos_engine` 仅有一处本地 TAP IPv6 DAD 平台适配，不涉及任何 App 协议；版本检查只有下限 `MISHARE_MIN_VERSION_CODE=50404`，无上限。
 
 ### 回退与安全
 
@@ -29,7 +30,7 @@
 
 | 产物 | SHA-256 |
 | --- | --- |
-| `out/MiAirDrop-2026.12.25.1.zip` | `a80edc67e9d26183fbf92f21cf0679b46cc80cb432623e9fc26e86819d335e50` |
+| `out/MiAirDrop-2026.12.25.1.zip` | `b7caf8abdef9e1782e0717a00968f222abf4bb5c8af4ad08b4d1d57b3b3f87db` |
 | `out/kmods/qca_cld3_kiwi_v2.ko`（S24 provider，内部名 `kiwi_v2`） | `53a5526d4bdff22497670ff5790b38a5a4d1e745e9b27fae8cb34d86c91cf5d0` |
 | `out/kmods/wonder.ko`（Wonder 消费者） | `58e56a9c1a9c8830c30c6fe1f2a4697ee69469b8c58f63959c550627a6c746ba` |
 | `out/kmods/mhifix.ko`（`cnss2` `fw_mem` 释放） | `8ff1f963bbacd87945529527fbf038624684038a5dd569b9995c0f11c7d3e895` |
@@ -40,7 +41,7 @@
 
 ### 真机验证记录（2026-12-25）
 
-- 测试机：小米 13 Ultra `ishtar`，内核 `5.15.197-android13-8-00017-g6a42d5ffa908-ab15936251`，KernelSU，SELinux Enforcing，小米互传 `versionCode 50501`。
+- 测试机：小米 13 Ultra `ishtar`，内核 `5.15.197-android13-8-00017-g6a42d5ffa908-ab15936251`，KernelSU，SELinux Enforcing，小米互传 `versionCode 50502`（`5.5.2_20261215_1841`）。
 - 默认自动启用：不创建 `arm`，保留 `state/last_success` 普通重启 → 约 48 s 到达 `READY READY_OK`，Binder `com.domestic.xoscomm.IDomesticXOsComm/default` 可查。
 - 双 WLAN 状态：`wlan0` 5 GHz（TP-LINK_5G_EA57，ch40/5200 MHz）+ `wlan1` 2.4 GHz（TP-LINK_EA57，ch11/2462 MHz），模块参数 `prealloc_disabled=Y`、`wonder_dual_sta=Y`。
 - `XOS_ENGINE_LOG=8 xos_bridge --runtime-test builtin 149 8`：
@@ -49,7 +50,14 @@
   - `wonder0` / `wondertap0` / `xos0` 均已创建并 UP；
   - XosEngine 与 Mac `cui0v0的mac mini`（`5a:87:d6:8d:8f:1b`）完成真实 AWDL 帧交换：`send PSF/MIF`、`receive MIF`、mDNS 服务响应、`TX action 193, data 10`、`RX action 27`，停止后 `SET_STATION_INFO removed peer`。
 - 用户真机确认：双 WLAN 加速开启时小米 ↔ Mac **双向发现与互传成功**。
-- 发布 ZIP `2026.12.25.1` 与上机测试的 `2026.12.24.3` 逐条目比对：仅 `module.prop` 的 `version` / `versionCode` 不同，其余文件（驱动、固件、`xos_bridge`、脚本）完全一致。
+- 被动接收验证（不打开分享页、只把可见性开关设为「所有人」）：
+  - LSPosed 钩子正常安装：`MiAirDropCoex: installed hook=...`、`installed receive switch hooks=...`；开关切换后日志 `MiAirDropCoex: AirDrop receiving on (everyone)`；
+  - 小米互传开始接收：`AirDropService: receive AWDL pre-start requested generation=1` → `XosEngine: start: channel 149` → `AwdlManager: XOS ready for AirDropReceive ... ch=149`；
+  - `xos0` 在 `accept_dad=0`、`dad_transmits=0` 下立即以非 `tentative` 的 `fe80::.../64` UP；
+  - `AirDropServer: Server listener bound to xos0 port=43337`（无 `EADDRNOTAVAIL` / `listener not bound` 报错）；
+  - `AirDropService: receive AWDL pre-start ready generation=1`、`NsdAdvertiser: Registering NSD service on bound network: 106`、`serviceDiscovery: [MdnsAdvertiser.xos0] ... _airdrop._tcp ... port: 43337 ... model=xiaomi`，`XosEngine: mdns bridge: own AirDrop records ptr=1 srv=1 (port 43337) txt=1`；
+  - Mac 端 `sharingd` 通过 `awdl0` 解析并连接该服务，手机端收到 `AirDropServer: request=null ... POST /Discover` 并返回 `200 bytes=597`；此前 Mac 端 AirDrop 出现设备并成功发起过 `Ask`（测试中由用户侧拒绝，仅验证可达性）。
+- 发布 ZIP `2026.12.25.1` 在已验证的 `2026.12.24.3` 基础上仅增加 `xos_engine/android/io.c` 的 IPv6 DAD 修复并重新编译 `xos_bridge`；三个 `.ko`、固件与脚本未变。
 
 ### 兼容范围与已知限制
 
@@ -62,7 +70,7 @@
 
 1. KernelSU 管理器刷入 `MiAirDrop-2026.12.25.1.zip`，重启（此时仍为原厂 Wi-Fi）。
 2. 首次测试：`su -c "touch /data/adb/modules/miairdrop/arm" && reboot`，等待约 1–2 分钟到达 `READY`。
-3. 在「小米互传 → 与 Apple 设备互传」中搜索并传输；此后开机默认自动启用。
+3. 在「小米互传 → 与 Apple 设备互传」中搜索并传输；被动接收需安装并启用 LSPosed 模块、作用域勾选小米互传，然后在控制中心/小米互传把可见性设为「所有人」（10 分钟窗口）即可被苹果设备发现。此后开机默认自动启用。
 
 详细构建、架构与故障排查见 [README.md](README.md)。
 

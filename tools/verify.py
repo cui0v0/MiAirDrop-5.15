@@ -271,6 +271,17 @@ int main(void) {
         subprocess.run([str(binary)], check=True)
 
 
+def verify_tun_dad():
+    source = (ROOT / 'xos_engine/android/io.c').read_text(encoding='utf-8')
+    assert 'static void disable_ipv6_dad(const char *ifname)' in source
+    for name in ('accept_dad', 'dad_transmits'):
+        assert f'"{name}"' in source
+    body = source[source.index('static int open_tun('):]
+    dns = body.index('disable_ipv6_dad(dev);')
+    assert dns < body.index('SIOCSIFHWADDR') < body.index('IFF_UP'), \
+        'DAD must be disabled after TUNSETIFF and before the interface is brought up'
+
+
 def verify_vht_rx_ini(controller, profile):
     assert 'ro.product.device' not in controller
     setup = controller[controller.index('prepare_vht_rx_ini() {'):
@@ -739,6 +750,7 @@ def verify_scripts(files, profile):
     verify_provider_load(controller, profile)
     verify_install(files, profile)
     verify_tx_amsdu_switch()
+    verify_tun_dad()
     verify_vht_rx_ini(controller, profile)
     verify_service_readiness(controller)
     verify_service_guard(service, controller, files)

@@ -3,7 +3,7 @@
 本目录是 [MiAirDrop 6.6](https://github.com/ColdLemonTea/MiAirDrop-6.6)（基线 `wxxsfxyzm/MiAirDrop`）在 **5.15 内核**上的 KernelSU 适配，目标设备为**小米 13 Ultra（`ishtar`，2304FPN6DC）**。LSPosed 模块源码与上游保持 0 修改，直接沿用。
 
 > **最高设计原则**：**保留未来小米「互联 / 小米互传」App 更新时的兼容性，不需要过多的二次适配。**
-> 凡是小米 App 直接交互的契约（Wonder 内核 ABI、XOS Binder 服务、`xos_bridge`/`xos_engine`、LSPosed）一律保持上游原样；硬件/内核差异全部收敛到内核 provider 薄适配层、`profile.sh` 与 `config.sh` 集中配置块。
+> 凡是小米 App 直接交互的契约（Wonder 内核 ABI、XOS Binder 服务、XOS Binder 命令/事件、`xos_bridge`、LSPosed）一律保持上游原样；硬件/内核差异全部收敛到内核 provider 薄适配层、`profile.sh` 与 `config.sh` 集中配置块。`xos_engine` 唯一一处 5.15 平台适配是在创建 `xos0` 时关闭 IPv6 DAD（见 §4.4），不改任何小米 App 交互契约。
 
 ## 1. 最终架构
 
@@ -13,7 +13,7 @@
 小米互传 App（com.miui.mishare.connectivity，未来任意 >=5.4.4 版本）
         | AIDL Binder: com.domestic.xoscomm.IDomesticXOsComm/default
         v
-xos_bridge（上游 0 修改）──► xos_engine 内置 AWDL 引擎（上游 0 修改，builtin）
+xos_bridge（上游 0 修改）──► xos_engine 内置 AWDL 引擎（上游 + 5.15 TAP DAD 适配，builtin）
         | netlink（nl80211 vendor cmds）
         v
 wonder.ko（上游 Wonder 消费者：wondertap.c / nl80211_ven_cmd.c / xiaomi_contract.h 等 100% 原样）
@@ -31,6 +31,12 @@ S24 官方固件 amss20.bin（S928BXXU6EZIF，SHA-256 37d409044902fb5e…）+ �
   1. 开机阶段完全不写 `/sys/module/firmware_class/parameters/path`，因此**不依赖 KernelSU preinit（`0x20`）标志，也不怕开机换固件失败导致 Wi-Fi 无法启动**。
   2. 切换时先停 Wi-Fi / HAL / `wpa_supplicant`，`rmmod kiwi_v2`（触发 `cnss2` MHI 下电），再调用本机专用 `mhifix.ko` 释放 `cnss2` 在开机时为较小原厂固件分配的 `fw_mem` DMA 缓冲（否则 6.45 MB 的 S24 固件会因预留内存不足无法重新分配）。
   3. 运行时把 `firmware_class.path` 临时设为 `<模块固件目录>,<原厂固件目录列表>`（逗号分隔；`amss20.bin` 取模块目录的 S24 版本，`bdwlan*`/`regdb`/INI 回退读取原厂文件，原厂文件永不落盘覆盖），加载 S24 `kiwi_v2`（预先确保 `ipa_fmwk` 已加载，并传入 `prealloc_disabled=1 qdf_log_dump_at_kernel_enable=1 wonder_dual_sta=1`）→ 等普通 `wlan0` UP → 确保 `mac80211` 已加载 → 加载 `wonder.ko` → 写 `wonder_enable=1` → `xos_bridge --serve` 发布 Binder。
+
+### 5.15 平台适配：`xos0` 关闭 IPv6 DAD 以支持被动接收
+
+- 上游 LSPosed 模块按小米互传自身的可见性开关工作：当开关为「所有人」（`mishare_switch_status=2`）时，自动向 `MiShareService` 发送 `AIRDROP_FORCE_START_RECEIVE`，无需手动打开分享页。
+- 小米互传启动接收后会立刻在 `xos0` 的 IPv6 link-local 地址上绑定 `AirDropServer`，并且只重试 3 次、每次约 200 ms。Android 5.15 内核对新建 TAP 接口默认启用 IPv6 DAD（约 1 s），地址在此期间处于 `tentative`，`bind()` 返回 `EADDRNOTAVAIL`，接收预启动因此失败并跳过 mDNS 注册，苹果设备无法被动发现。
+- 修复：`xos_engine/android/io.c` 的 `open_tun()` 在 `TUNSETIFF` 之后、`IFF_UP` 之前向 `/proc/sys/net/ipv6/conf/<ifname>/{accept_dad,dad_transmits}` 写入 `0`，使 `xos0` link-local 地址立即可用。这只改变本地 TAP 接口的 IPv6 配置时机，不涉及任何小米 App 契约或协议；`tools/verify.py` 会校验该调用位于 `TUNSETIFF` 与 `IFF_UP` 之间。
 
 ### 双 WLAN 加速兼容（单 STA / STA+STA）
 
@@ -53,7 +59,7 @@ S24 官方固件 amss20.bin（S928BXXU6EZIF，SHA-256 37d409044902fb5e…）+ �
 ## 2. 兼容未来小米 App 更新的具体约束
 
 1. `kernel/wonder/` 中的小米契约文件（`wondertap.c`、`wondertap_abi.h`、`nl80211_ven_cmd.c`、`xiaomi_contract.h`、`wonder_ven_cmd.h` 等）与上游逐字节一致；`main.c` 只把 provider 获取改为读取 S24 导出的 `qca_s23_wonder_priv`；`mac80211.c`/`debugfs.c` 仅有 `LINUX_VERSION_CODE` 保护的 5.15 机械 API 回移。
-2. `xos_bridge/`、`xos_engine/`、`lsposed/` 与上游 **0 差异**（已用 `diff -rq` 验证）。
+2. `xos_bridge/`、`lsposed/` 与上游 **0 差异**（已用 `diff -rq` 验证）；`xos_engine/` 仅 `android/io.c` 增加一处 5.15 平台适配（`open_tun()` 中关闭 `xos0` 的 IPv6 DAD），其余与上游一致。
 3. S24 官方 provider 逻辑默认与上游一致；`kernel/ishtar/provider/apply-ishtar.sh` 额外注入的差异只有：`ishtar_cnss_compat.h`（外部兼容头）、导出 `qca_s23_wonder_priv` 交接变量，以及可选模块参数 `wonder_dual_sta`（默认 `0`，不传参时行为与 S24 原版逐字节等价；仅为双 WLAN 兼容放宽“恰好两个非 MLO STA”门禁）。
 4. 版本检查**只设下限** `MISHARE_MIN_VERSION_CODE=50404`（小米互传 5.4.4），永不设上限；未来小米升级 App 后只要最低版本满足即可继续使用。
 5. 集中配置位于 `config.sh`（模板 `module/config.sh.in`）与 `$MODDIR/custom.conf`（可选覆盖文件，模块覆盖安装不会覆盖 `custom.conf`）：
@@ -72,12 +78,12 @@ S24 官方固件 amss20.bin（S928BXXU6EZIF，SHA-256 37d409044902fb5e…）+ �
 
 | 产物 | 位置 | 说明 |
 | --- | --- | --- |
-| KernelSU 模块 ZIP | `out/MiAirDrop-2026.12.25.1.zip` | **发布版**。已通过 `tools/verify.py` 完整校验并在 ishtar 真机验证：首次 `arm` 单次测试到达 `READY`，成功后重启默认自动启用；单 STA 与「双 WLAN 加速」STA+STA（`wlan0` 5 GHz + `wlan1` 2.4 GHz）均验证通过（2026-12-25），SHA-256 `a80edc67e9d26183fbf92f21cf0679b46cc80cb432623e9fc26e86819d335e50` |
+| KernelSU 模块 ZIP | `out/MiAirDrop-2026.12.25.1.zip` | **发布版**。已通过 `tools/verify.py` 完整校验并在 ishtar 真机验证：首次 `arm` 单次测试到达 `READY`，成功后重启默认自动启用；单 STA 与「双 WLAN 加速」STA+STA（`wlan0` 5 GHz + `wlan1` 2.4 GHz）均验证通过；被动接收（开关=所有人、无需手动分享）下 `AirDropServer` 绑定 `xos0`、`_airdrop._tcp` mDNS 注册成功且 Mac 通过 AWDL 完成 `POST /Discover`（2026-12-25），SHA-256 `b7caf8abdef9e1782e0717a00968f222abf4bb5c8af4ad08b4d1d57b3b3f87db` |
 | S24 WLAN provider | `out/kmods/qca_cld3_kiwi_v2.ko` | 内部名 `kiwi_v2`，约 28 MB（已 `llvm-strip --strip-debug`），依赖 `cnss2,ipa_fmwk,cfg80211,cnss_prealloc,cnss_nl,cnss_utils`；含 `wonder_dual_sta` 可选参数，SHA-256 `53a5526d4bdff22497670ff5790b38a5a4d1e745e9b27fae8cb34d86c91cf5d0` |
 | Wonder 消费者 | `out/kmods/wonder.ko` | 内部名 `wonder`，依赖 `cfg80211,mac80211,kiwi_v2`，SHA-256 `58e56a9c1a9c8830c30c6fe1f2a4697ee69469b8c58f63959c550627a6c746ba` |
 | `cnss2` `fw_mem` 释放 | `out/kmods/mhifix.ko` | 内部名 `mhifix`，依赖 `cnss2`；一次性运行后返回 `-EAGAIN`（设计如此，脚本以 dmesg 标记 `MIAIRDROP_MHIFIX_OK mode=report/freed` 判成功），SHA-256 `8ff1f963bbacd87945529527fbf038624684038a5dd569b9995c0f11c7d3e895` |
 
-> 发布说明与真机验证记录见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。`2026.12.25.1` 与真机验证的 `2026.12.24.3` 内容完全一致，仅 `module.prop` 的版本号不同；旧测试包 `out/MiAirDrop-2026.12.24.2.zip`（无 `wonder_dual_sta`，双 WLAN 下会失败）不用于发布。
+> 发布说明与真机验证记录见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。`2026.12.25.1` 在 `2026.12.24.3` 基础上增加了 `xos0` 关闭 IPv6 DAD 的被动接收修复（`xos_bridge` 重新编译），其余内容不变；旧测试包 `out/MiAirDrop-2026.12.24.2.zip`（无 `wonder_dual_sta`，双 WLAN 下会失败）不用于发布。
 
 三个 `.ko` 均使用与本机内核 `5.15.197-android13-8-00017-g6a42d5ffa908-ab15936251` 完全相同的 clang `r450784e`（build 8508608）编译（LTO/CFI/MODVERSIONS 开启），针对从 `boot.img` 提取的 kallsyms + GKI `abi_gki_aarch64.xml` + 原厂模块导出符号组成的 **10,793 项严格 `Module.symvers`** 校验：**导入符号 0 缺失、0 CRC 不匹配**（provider 537 项、wonder 101 项、mhifix 17 项）。
 
@@ -108,11 +114,11 @@ python3 -B tools/build.py \
 python3 -B tools/verify.py out/MiAirDrop-2026.12.25.1.zip
 ```
 
-固件默认直接复用 K70 Pro 适配目录中的 `37d409044902fb5e/kiwi/amss20.bin`（其它 `--blobs` 目录布局见 [blobs/README.md](blobs/README.md)）。`build.py` 会用 NDK 从本仓库 0 修改的 `xos_bridge` + `xos_engine` 源码交叉编译 `bin/xos_bridge`。如果 NDK 不在默认 SDK 目录，可加 `--ndk /path/to/ndk`。
+固件默认直接复用 K70 Pro 适配目录中的 `37d409044902fb5e/kiwi/amss20.bin`（其它 `--blobs` 目录布局见 [blobs/README.md](blobs/README.md)）。`build.py` 会用 NDK 从本仓库源码交叉编译 `bin/xos_bridge`（`xos_bridge/` 上游 0 修改，`xos_engine/` 仅含上述 `xos0` IPv6 DAD 适配）。如果 NDK 不在默认 SDK 目录，可加 `--ndk /path/to/ndk`。
 
 ### 4.3 LSPosed 组件（可选，沿用上游）
 
-LSPosed 模块只负责在 AirDrop 传输期间尽量保持已连接的 5 GHz Wi-Fi，不影响基础互传功能：
+LSPosed 模块负责在「所有人」可见开关下自动触发/停止 AirDrop 接收（被动接收，无需手动打开分享页），并在 AirDrop 传输期间尽量保持已连接的 5 GHz Wi-Fi；它可以完全沿用上游预编译 APK：
 
 - 直接安装上游预编译 APK 即可（源码 0 修改）：例如上游 6.6 README 引用的 [MiAirDrop-5GHz-LSPosed-1.0.0.apk](https://github.com/wxxsfxyzm/MiAirDrop/releases/download/2026.12.04.13/MiAirDrop-5GHz-LSPosed-1.0.0.apk)，或 [wxxsfxyzm/MiAirDrop Releases](https://github.com/wxxsfxyzm/MiAirDrop/releases) 中的最新版本。
 - 或使用本仓库 `lsposed/` 自行构建（`./gradlew :app:assembleRelease`）：`minSdk=35`，本机当前 Android 17（SDK 37）满足要求；在 LSPosed 管理器中启用后按模块说明勾选作用域并重启或强停目标 App 生效。
@@ -120,7 +126,7 @@ LSPosed 模块只负责在 AirDrop 传输期间尽量保持已连接的 5 GHz Wi
 ## 5. 安装与单次测试步骤
 
 1. 确认已安装 **KernelSU**（支持运行时 `ksud sepolicy apply` 与模块脚本即可，**不要求 preinit**），当前内核版本为 `5.15.197-android13-8-00017-g6a42d5ffa908-ab15936251`（或符号 CRC 一致）。
-2. 确认小米互传 `versionCode >= 50404`（本机已核实 5.5.1 / `50501`）。
+2. 确认小米互传 `versionCode >= 50404`（本机已核实 5.5.2 / `50502`）。
 3. 在 KernelSU 管理器中安装 `out/MiAirDrop-2026.12.25.1.zip`。安装脚本只检查平台（`kalama` + `kiwi_v2` + `ro.hardware=qcom`）、5.15 内核系列、小米互传最低版本和 `targetSdk`（动态生成 `sepolicy.rule`），并授予 `NETWORK_FACTORY` 权限；**安装后不自动启用，重启后仍是原厂 Wi-Fi**。
 4. 正常重启一次，确认系统与 Wi-Fi 一切正常。
 5. 开始**单次测试**（当前 adb 处于未连接状态，测试前请先连上手机以便取日志；也可以用 OTG/网络 adb）：
