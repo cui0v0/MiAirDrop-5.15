@@ -1,0 +1,6 @@
+id=miairdrop
+name=MiAirDrop
+version=@VERSION@
+versionCode=@VERSION_CODE@
+author=MiAirDrop
+description=@SUMMARY@适配版；安全模式：默认休眠，创建 arm 文件启用一次，异常自动停用

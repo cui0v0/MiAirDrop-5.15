@@ -1,0 +1,171 @@
+--- a/qca-wifi-host-cmn/dp/wifi3.0/be/dp_be_tx.c
++++ b/qca-wifi-host-cmn/dp/wifi3.0/be/dp_be_tx.c
+@@ -16,6 +16,12 @@
+  * TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+  * PERFORMANCE OF THIS SOFTWARE.
+  */
++
++#ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
++#include <linux/etherdevice.h>
++#include <linux/ieee80211.h>
++#include <linux/moduleparam.h>
++#endif
+ 
+ #include "cdp_txrx_cmn_struct.h"
+ #include "dp_types.h"
+@@ -1596,6 +1602,62 @@
+ }
+ #endif
+ 
++#ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
++/* Adapt the peer AST TX path from MiAirDrop 878154c for dada's BE rings. */
++static bool wonder_ast_override;
++module_param(wonder_ast_override, bool, 0644);
++MODULE_PARM_DESC(wonder_ast_override, "Send Wonder raw unicast data via the remote peer AST");
++
++static atomic_long_t wonder_ast_overrides = ATOMIC_LONG_INIT(0);
++
++static int dp_wonder_ast_count_get(char *buffer, const struct kernel_param *param)
++{
++	return scnprintf(buffer, PAGE_SIZE, "%ld\n", atomic_long_read(param->arg));
++}
++
++static const struct kernel_param_ops dp_wonder_ast_count_ops = {
++	.get = dp_wonder_ast_count_get,
++};
++module_param_cb(wonder_ast_overrides, &dp_wonder_ast_count_ops,
++		&wonder_ast_overrides, 0444);
++MODULE_PARM_DESC(wonder_ast_overrides, "Wonder data frames submitted with a remote peer AST");
++
++static bool dp_tx_wonder_peer_ast(struct dp_soc *soc, struct dp_vdev *vdev,
++				  qdf_nbuf_t nbuf, uint16_t *ast_idx,
++				  uint16_t *ast_hash)
++{
++	const struct ieee80211_hdr *header;
++	struct dp_peer *peer;
++	bool mapped = false;
++
++	if (!nbuf || qdf_nbuf_headlen(nbuf) < offsetof(struct ieee80211_hdr, addr4))
++		return false;
++	header = (const struct ieee80211_hdr *)qdf_nbuf_data(nbuf);
++	if (!ieee80211_is_data(header->frame_control) ||
++	    is_multicast_ether_addr(header->addr1) ||
++	    ether_addr_equal(header->addr1, vdev->mac_addr.raw))
++		return false;
++
++	peer = dp_peer_find_hash_find(soc, (uint8_t *)header->addr1, 0,
++				     vdev->vdev_id, DP_MOD_ID_TX);
++	if (!peer)
++		return false;
++
++	/* The peer map publishes its AST before assigning the peer ID. */
++	qdf_spin_lock_bh(&soc->peer_map_lock);
++	if (peer->vdev == vdev && peer->peer_id != HTT_INVALID_PEER &&
++	    peer->ast_idx != HTT_INVALID_PEER &&
++	    soc->peer_id_to_obj_map[peer->peer_id] == peer) {
++		*ast_idx = peer->ast_idx;
++		*ast_hash = peer->ast_hash;
++		mapped = true;
++	}
++	qdf_spin_unlock_bh(&soc->peer_map_lock);
++	dp_peer_unref_delete(peer, DP_MOD_ID_TX);
++	return mapped;
++}
++#endif
++
+ QDF_STATUS
+ dp_tx_hw_enqueue_be(struct dp_soc *soc, struct dp_vdev *vdev,
+ 		    struct dp_tx_desc_s *tx_desc, uint16_t fw_metadata,
+@@ -1616,6 +1678,9 @@
+ 	uint8_t num_desc_bytes = HAL_TX_DESC_LEN_BYTES;
+ 	uint16_t ast_idx = vdev->bss_ast_idx;
+ 	uint16_t ast_hash = vdev->bss_ast_hash;
++#ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
++	bool use_wonder_peer_ast = false;
++#endif
+ 	uint32_t hp;
+ 
+ 	be_vdev = dp_get_be_vdev_from_dp_vdev(vdev);
+@@ -1648,6 +1713,14 @@
+ 					     &ast_idx, &ast_hash);
+ 	}
+ 
++#ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
++	if (READ_ONCE(wonder_ast_override) && !tx_exc_metadata &&
++	    vdev->opmode == wlan_op_mode_passthrough &&
++	    vdev->tx_encap_type == htt_cmn_pkt_type_raw)
++		use_wonder_peer_ast = dp_tx_wonder_peer_ast(soc, vdev,
++							   tx_desc->nbuf,
++							   &ast_idx, &ast_hash);
++#endif
+ 	hal_tx_desc_cached = (void *)cached_desc;
+ 
+ 	if (dp_sawf_tag_valid_get(tx_desc->nbuf)) {
+@@ -1722,6 +1795,12 @@
+ 		dp_sawf_tx_enqueue_fail_peer_stats(soc, tx_desc);
+ 		goto ring_access_fail;
+ 	}
++
++#ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
++	if (use_wonder_peer_ast && atomic_long_inc_return(&wonder_ast_overrides) <= 3)
++		pr_info("Wonder TX via peer AST vdev %u index %u hash %u self %u\n",
++			vdev->vdev_id, ast_idx, ast_hash, vdev->bss_ast_idx);
++#endif
+ 
+ 	tx_desc->flags |= DP_TX_DESC_FLAG_QUEUED_TX;
+ 	dp_vdev_peer_stats_update_protocol_cnt_tx(vdev, tx_desc->nbuf);
+--- a/qca-wifi-host-cmn/dp/wifi3.0/dp_peer.c
++++ b/qca-wifi-host-cmn/dp/wifi3.0/dp_peer.c
+@@ -2670,6 +2670,7 @@
+  * @peer_mac_addr: peer mac address
+  * @peer_id: peer id to be mapped
+  * @hw_peer_id: HW ast index
++ * @ast_hash: HW AST hash for link peers
+  * @vdev_id: vdev_id
+  * @peer_type: peer type (link or MLD)
+  *
+@@ -2678,7 +2679,7 @@
+  */
+ static inline struct dp_peer *dp_peer_find_add_id(struct dp_soc *soc,
+ 	uint8_t *peer_mac_addr, uint16_t peer_id, uint16_t hw_peer_id,
+-	uint8_t vdev_id, enum cdp_peer_type peer_type)
++	uint16_t ast_hash, uint8_t vdev_id, enum cdp_peer_type peer_type)
+ {
+ 	struct dp_peer *peer;
+ 	struct cdp_peer_info peer_info = { 0 };
+@@ -2720,6 +2721,11 @@
+ 			QDF_ASSERT(0);
+ 			return NULL;
+ 		}
++		/* Initialize the link AST before making peer_id visible to TX. */
++		if (peer_type == CDP_LINK_PEER_TYPE) {
++			peer->ast_hash = ast_hash;
++			peer->ast_idx = hw_peer_id;
++		}
+ 		dp_peer_find_id_to_obj_add(soc, peer, peer_id);
+ 		if (soc->arch_ops.dp_partner_chips_map)
+ 			soc->arch_ops.dp_partner_chips_map(soc, peer, peer_id);
+@@ -2819,7 +2825,7 @@
+ 	}
+ 
+ 	peer = dp_peer_find_add_id(soc, peer_mac_addr, ml_peer_id,
+-				   hw_peer_id, vdev_id, CDP_MLD_PEER_TYPE);
++				   hw_peer_id, 0, vdev_id, CDP_MLD_PEER_TYPE);
+ 	if (peer) {
+ 		if (wlan_op_mode_sta == peer->vdev->opmode &&
+ 		    qdf_mem_cmp(peer->mac_addr.raw,
+@@ -3017,13 +3023,10 @@
+ 		}
+ 
+ 		peer = dp_peer_find_add_id(soc, peer_mac_addr, peer_id,
+-					   hw_peer_id, vdev_id,
++					   hw_peer_id, ast_hash, vdev_id,
+ 					   CDP_LINK_PEER_TYPE);
+ 
+ 		if (peer) {
+-			/* Updating ast_hash and ast_idx in peer level */
+-			peer->ast_hash = ast_hash;
+-			peer->ast_idx = hw_peer_id;
+ 			vdev = peer->vdev;
+ 			dp_peer_map_update_bss_ast(soc, peer, hw_peer_id, ast_hash);
+ 

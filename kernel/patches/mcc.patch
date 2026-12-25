@@ -1,0 +1,536 @@
+--- a/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c
++++ b/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c
+@@ -1604,7 +1604,15 @@
+ MODULE_PARM_DESC(wonder_exclusive_trial,
+ 	"Permit one exclusive Xiaomi raw VDEV with fresh services; reload WLAN afterwards");
+ static DEFINE_MUTEX(wt_vdev_trial_lock);
++/* Firmware schedules one Wonder VDEV alongside an existing STA. */
++static bool wonder_allow_mcc;
++module_param(wonder_allow_mcc, bool, 0444);
++MODULE_PARM_DESC(wonder_allow_mcc,
++	"Allow an existing STA and Wonder to share the radio");
++
+ static bool wt_vdev_trial_claimed;
++static u8 wt_vdev_trial_id;
++static bool wt_vdev_delete_ack;
+ static struct wlan_objmgr_psoc *wt_vdev_trial_psoc;
+ static bool wt_vdev_idle_rearm;
+ static unsigned long wt_vdev_transport_epoch;
+@@ -1638,6 +1646,48 @@
+ 	mutex_unlock(&wt_vdev_trial_lock);
+ }
+ 
++bool mlme_wonder_mcc_enabled(void)
++{
++	return wonder_allow_mcc;
++}
++
++bool mlme_wonder_release_vdev(struct wlan_objmgr_psoc *psoc, u8 vdev_id,
++			     bool require_firmware_ack)
++{
++	bool released = false;
++
++	if (!wonder_allow_mcc)
++		return true;
++
++	mutex_lock(&wt_vdev_trial_lock);
++	if (wt_vdev_trial_claimed && wt_vdev_trial_psoc == psoc &&
++	    wt_vdev_trial_id == vdev_id &&
++	    (!require_firmware_ack || wt_vdev_delete_ack)) {
++		wt_vdev_trial_psoc = NULL;
++		wt_vdev_trial_claimed = false;
++		released = true;
++	}
++	mutex_unlock(&wt_vdev_trial_lock);
++
++	if (released)
++		mlme_info("Wonder released vdev %u firmware delete ack %u",
++			  vdev_id, require_firmware_ack);
++	return released;
++}
++
++static void wt_vdev_trial_record_delete(struct wlan_objmgr_psoc *psoc,
++					u8 vdev_id)
++{
++	if (!wonder_allow_mcc)
++		return;
++
++	mutex_lock(&wt_vdev_trial_lock);
++	if (wt_vdev_trial_claimed && wt_vdev_trial_psoc == psoc &&
++	    wt_vdev_trial_id == vdev_id)
++		wt_vdev_delete_ack = true;
++	mutex_unlock(&wt_vdev_trial_lock);
++}
++
+ static bool wt_vdev_trial_services(struct wlan_objmgr_psoc *psoc)
+ {
+ 	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+@@ -1662,7 +1712,8 @@
+ 	}
+ 	if (!raw)
+ 		goto out;
+-	if (!wt_vdev_exclusive_trial || !wt_vdev_trial_services(psoc)) {
++	if ((!wt_vdev_exclusive_trial && !wonder_allow_mcc) ||
++	    !wt_vdev_trial_services(psoc)) {
+ 		status = QDF_STATUS_E_NOSUPPORT;
+ 		goto out;
+ 	}
+@@ -1674,14 +1725,16 @@
+ 	wlan_psoc_obj_lock(psoc);
+ 	count = psoc->soc_objmgr.wlan_vdev_count;
+ 	wlan_psoc_obj_unlock(psoc);
+-	if (count != 1) {
++	if (count != 1 && !wonder_allow_mcc) {
+ 		status = QDF_STATUS_E_BUSY;
+ 		goto out;
+ 	}
+ 	wt_vdev_trial_psoc = psoc;
++	wt_vdev_trial_id = wlan_vdev_get_id(vdev);
++	wt_vdev_delete_ack = false;
+ 	wt_vdev_trial_claimed = true;
+-	mlme_info("exclusive Wonder trial claimed vdev %u; full transport teardown required afterwards",
+-		  wlan_vdev_get_id(vdev));
++	mlme_info("Wonder claimed vdev %u, total vdevs %u, coexistence %u",
++		  wt_vdev_trial_id, count, wonder_allow_mcc);
+ out:
+ 	mutex_unlock(&wt_vdev_trial_lock);
+ 	return status;
+@@ -1700,7 +1753,8 @@
+ 	if (!psoc)
+ 		return QDF_STATUS_E_INVAL;
+ 	mutex_lock(&wt_vdev_trial_lock);
+-	if (wt_vdev_exclusive_trial && wt_vdev_trial_claimed &&
++	if ((wt_vdev_exclusive_trial || wonder_allow_mcc) &&
++	    wt_vdev_trial_claimed &&
+ 	    wt_vdev_trial_psoc == psoc && wt_vdev_trial_services(psoc)) {
+ 		/* Xiaomi reference and target host map QDF role 17 to type 9/0.
+ 		 * This is an opt-in hardware trial, not a compatibility assertion.
+@@ -1860,8 +1914,10 @@
+ 			  vdev_mlme->vdev->vdev_objmgr.vdev_id);
+ 	vdev_mlme->ext_vdev_ptr =
+ 		qdf_mem_malloc(sizeof(struct mlme_legacy_priv));
+-	if (!vdev_mlme->ext_vdev_ptr)
+-		return QDF_STATUS_E_NOMEM;
++	if (!vdev_mlme->ext_vdev_ptr) {
++		status = QDF_STATUS_E_NOMEM;
++		goto no_create;
++	}
+ 
+ 	mlme_init_rate_config(vdev_mlme);
+ 	mlme_init_connect_chan_info_config(vdev_mlme);
+@@ -1888,7 +1944,7 @@
+ 	if (QDF_IS_STATUS_ERROR(status)) {
+ 		mlme_err("Get vdev type failed; status:%d", status);
+ 		mlme_ext_handler_destroy(vdev_mlme);
+-		return status;
++		goto no_create;
+ 	}
+ 
+ 	status = vdev_mgr_create_send(vdev_mlme);
+@@ -1900,6 +1956,15 @@
+ 	}
+ 
+ 	return status;
++
++no_create:
++#ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
++	if (wlan_vdev_mlme_get_opmode(vdev_mlme->vdev) ==
++	    QDF_WONDER_PASSTHROUGH_MODE)
++		mlme_wonder_release_vdev(wlan_vdev_get_psoc(vdev_mlme->vdev),
++					wlan_vdev_get_id(vdev_mlme->vdev), false);
++#endif
++	return status;
+ }
+ 
+ #ifdef WLAN_FEATURE_DYNAMIC_MAC_ADDR_UPDATE
+@@ -2094,6 +2159,10 @@
+ 			       struct vdev_delete_response *rsp)
+ {
+ 	mlme_legacy_debug("vdev id = %d ", rsp->vdev_id);
++#ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
++	if (rsp->firmware_confirmed)
++		wt_vdev_trial_record_delete(psoc, rsp->vdev_id);
++#endif
+ 	return wma_vdev_detach_callback(rsp);
+ }
+ 
+--- a/qcacld-3.0/core/wma/inc/miairdrop_wonder_vdev_lifetime.h
++++ b/qcacld-3.0/core/wma/inc/miairdrop_wonder_vdev_lifetime.h
+@@ -4,6 +4,11 @@
+ #include <linux/types.h>
+ struct wlan_objmgr_psoc;
+ #ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
++bool mlme_wonder_mcc_enabled(void);
++/* Release after host teardown plus a genuine WMI delete response, or
++ * before any create request reached the target. */
++bool mlme_wonder_release_vdev(struct wlan_objmgr_psoc *psoc, u8 vdev_id,
++			     bool require_firmware_ack);
+ /* Only the completed normal HDD idle-stop tail may assert clean. VDEV stop,
+  * interface deletion, or WMA close alone are not transport quiescence. */
+ void mlme_wonder_transport_closed(struct wlan_objmgr_psoc *psoc, bool clean);
+--- a/qca-wifi-host-cmn/umac/mlme/vdev_mgr/dispatcher/inc/wlan_vdev_mgr_tgt_if_rx_defs.h
++++ b/qca-wifi-host-cmn/umac/mlme/vdev_mgr/dispatcher/inc/wlan_vdev_mgr_tgt_if_rx_defs.h
+@@ -164,9 +164,11 @@
+ /**
+  * struct vdev_delete_response - delete response structure
+  * @vdev_id: vdev id
++ * @firmware_confirmed: response came from WMI
+  */
+ struct vdev_delete_response {
+ 	uint8_t vdev_id;
++	bool firmware_confirmed;
+ };
+ 
+ /**
+--- a/qca-wifi-host-cmn/wmi/src/wmi_unified_vdev_tlv.c
++++ b/qca-wifi-host-cmn/wmi/src/wmi_unified_vdev_tlv.c
+@@ -274,6 +274,7 @@
+ 
+ 	qdf_mem_zero(delete_rsp, sizeof(*delete_rsp));
+ 	delete_rsp->vdev_id = ev->vdev_id;
++	delete_rsp->firmware_confirmed = true;
+ 
+ 	return QDF_STATUS_SUCCESS;
+ }
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+@@ -8370,6 +8370,7 @@
+ static int
+ hdd_passthrough_destroy_owned_vdev(struct hdd_adapter *adapter)
+ {
++	u8 vdev_id = adapter->deflink->vdev_id;
+ 	int ret;
+ 
+ 	if (!qdf_atomic_read(&adapter->passthrough_vdev_owned))
+@@ -8383,6 +8384,12 @@
+ 	if (ret) {
+ 		adapter->passthrough_teardown_failed = true;
+ 		return ret;
++	}
++
++	if (!mlme_wonder_release_vdev(adapter->hdd_ctx->psoc, vdev_id, true)) {
++		hdd_err("Wonder vdev %u delete was not confirmed by firmware", vdev_id);
++		adapter->passthrough_teardown_failed = true;
++		return -EIO;
+ 	}
+ 
+ 	qdf_atomic_set(&adapter->passthrough_dp_registered, 0);
+@@ -8495,6 +8502,19 @@
+ 	return ret;
+ }
+ 
++static bool hdd_wonder_sta_concurrency_allowed(struct hdd_context *hdd_ctx)
++{
++	struct wlan_objmgr_psoc *psoc = hdd_ctx->psoc;
++	u32 count = policy_mgr_get_connection_count(psoc);
++
++	/* One associated STA is the supported shared-radio topology here. */
++	return count <= 1 &&
++	       count == policy_mgr_mode_specific_connection_count(psoc,
++							  PM_STA_MODE, NULL) &&
++	       !hdd_is_connection_in_progress(NULL, NULL) &&
++	       !hdd_is_sta_connect_or_link_switch_in_prog(hdd_ctx);
++}
++
+ int hdd_set_passthrough_channel(struct hdd_adapter *adapter, uint32_t freq,
+ 				enum phy_ch_width ch_width)
+ {
+@@ -8537,8 +8557,16 @@
+ 		qdf_atomic_dec(in_progress);
+ 		return ret;
+ 	}
+-	if (!policy_mgr_is_chan_change_allowed_for_passthru(hdd_ctx->psoc,
+-							    freq)) {
++	if (mlme_wonder_mcc_enabled()) {
++		if (!hdd_wonder_sta_concurrency_allowed(hdd_ctx) ||
++		    wlan_hdd_change_hw_mode_for_given_chnl(adapter, freq,
++					POLICY_MGR_UPDATE_REASON_SET_OPER_CHAN)) {
++			hdd_warn("Wonder coexistence unavailable on %u MHz", freq);
++			qdf_atomic_dec(in_progress);
++			return -EBUSY;
++		}
++	} else if (!policy_mgr_is_chan_change_allowed_for_passthru(hdd_ctx->psoc,
++								   freq)) {
+ 		hdd_warn("passthrough channel %u conflicts with active concurrency",
+ 			 freq);
+ 		qdf_atomic_dec(in_progress);
+@@ -8595,6 +8623,17 @@
+ 
+ 	adapter->passthrough_freq = freq;
+ 	adapter->passthrough_ch_width = ch_width;
++	if (mlme_wonder_mcc_enabled()) {
++		struct connection_info info[MAX_NUMBER_OF_CONC_CONNECTIONS] = {0};
++		u8 vdev_id = adapter->deflink->vdev_id;
++		u32 mac_id = wlan_mlme_get_vdev_mac_id(hdd_ctx->pdev, vdev_id);
++
++		hdd_info("Wonder vdev %u freq %u hw_mac %u",
++			 vdev_id, freq, mac_id);
++		if (policy_mgr_get_connection_info(hdd_ctx->psoc, info) == 1)
++			hdd_info("Wonder coexisting vdev %u freq %u hw_mac %u",
++				 info[0].vdev_id, info[0].ch_freq, info[0].mac_id);
++	}
+ 	wlan_hdd_netif_queue_control(adapter,
+ 				     WLAN_START_ALL_NETIF_QUEUE_N_CARRIER,
+ 				     WLAN_CONTROL_PATH);
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -44,6 +44,7 @@
+ #include "wlan_hdd_object_manager.h"
+ #include <wlan_hdd_packet_filter_api.h>
+ #include <wlan_pmo_ucfg_api.h>
++#include "miairdrop_wonder_vdev_lifetime.h"
+ #include "miairdrop_wonder_wma_control.h"
+ #include "miairdrop_wonder_station.h"
+ #include "miairdrop_wonder_peer_owner.h"
+@@ -192,6 +193,9 @@
+ 		return -ENODEV;
+ 	/* The exclusive trial already requires a WLAN reload after this session.
+ 	 * Reload restores the normal IMPS policy. Do not enable it during drain. */
++	if (mlme_wonder_mcc_enabled())
++		return 0;
++
+ 	status = wma_enable_disable_imps(
+ 		adapter->hdd_ctx->pdev->pdev_objmgr.wlan_pdev_id, 0);
+ 	if (QDF_IS_STATUS_ERROR(status))
+@@ -218,9 +222,8 @@
+ 	ret = hdd_set_passthrough_channel(adapter, freq, width);
+ 	if (ret)
+ 		return ret;
+-	/* Compact Peach RX TLVs do not subscribe sw_phy_meta_data. Publish the
+-	 * confirmed frequency through the existing CDP channel parameter. The
+-	 * exclusive trial has one active raw VDEV on this PDEV. */
++	/* Compact Peach RX TLVs omit sw_phy_meta_data. Cache the confirmed
++	 * frequency on the raw VDEV for its radiotap channel field. */
+ 	value.cdp_vdev_param_mon_freq = freq;
+ 	status = cdp_txrx_set_vdev_param(soc, adapter->deflink->vdev_id,
+ 				       CDP_MONITOR_FREQUENCY, value);
+@@ -321,6 +324,27 @@
+ 	instance->peer_stop_error = wt_peer_owner_stop_scope(instance->peer_wma,
+ 		instance->peer_epoch, instance->peer_vdev, instance->peer_generation);
+ 	return instance->peer_stop_error;
++}
++
++static QDF_STATUS
++hdd_wondertap_destroy_session(struct hdd_wondertap_instance *instance,
++			      bool normal_teardown)
++{
++	QDF_STATUS status = wlan_hdd_destroy_wondertap_intf(instance->hdd_ctx);
++	int ret;
++
++	if (QDF_IS_STATUS_ERROR(status) || !normal_teardown ||
++	    !mlme_wonder_mcc_enabled() || !instance->peer_wma)
++		return status;
++
++	/* The normal delete ACK follows the peer responses in the serialized
++	 * WMI path. HDD has stopped TX and drained its peer borrowers. */
++	ret = wt_peer_owner_retire_scope(instance->peer_wma, instance->peer_epoch,
++					instance->peer_vdev, instance->peer_generation);
++	if (ret)
++		hdd_err("failed to retire Wonder peer scope: %d", ret);
++
++	return qdf_status_from_os_return(ret);
+ }
+ 
+ static DEFINE_MUTEX(hdd_wondertap_lifecycle_lock);
+@@ -836,7 +860,7 @@
+ 		osif_psoc_sync_op_stop(psoc_sync);
+ 		psoc_sync = NULL;
+ 	}
+-	status = wlan_hdd_destroy_wondertap_intf(hdd_ctx);
++	status = hdd_wondertap_destroy_session(instance, true);
+ 	if (QDF_IS_STATUS_ERROR(status)) {
+ 		hdd_err("failed to roll back WonderTap interface: %d", status);
+ 		hdd_wondertap_release_instance(provider, instance, true);
+@@ -949,7 +973,7 @@
+ 		osif_psoc_sync_op_stop(psoc_sync);
+ 	}
+ 
+-	status = wlan_hdd_destroy_wondertap_intf(instance->hdd_ctx);
++	status = hdd_wondertap_destroy_session(instance, normal_teardown);
+ 	if (QDF_IS_STATUS_ERROR(status))
+ 		hdd_err("failed to destroy WonderTap interface: %d", status);
+ 
+--- a/qca-wifi-host-cmn/dp/wifi3.0/dp_types.h
++++ b/qca-wifi-host-cmn/dp/wifi3.0/dp_types.h
+@@ -4335,6 +4335,9 @@
+ 
+ 	/* Rx Decapsulation type for this VAP */
+ 	enum htt_cmn_pkt_type rx_decap_type;
++#ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
++	u32 passthrough_rx_freq;
++#endif
+ 
+ 	/* WDS enabled */
+ 	bool wds_enabled;
+--- a/qca-wifi-host-cmn/dp/wifi3.0/dp_main.c
++++ b/qca-wifi-host-cmn/dp/wifi3.0/dp_main.c
+@@ -9227,7 +9227,7 @@
+ 	case CDP_MONITOR_FREQUENCY:
+ #ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
+ 		if (vdev->opmode == wlan_op_mode_passthrough) {
+-			WRITE_ONCE(vdev->pdev->operating_channel.freq,
++			WRITE_ONCE(vdev->passthrough_rx_freq,
+ 				   val.cdp_vdev_param_mon_freq);
+ 			break;
+ 		}
+--- a/qca-wifi-host-cmn/dp/wifi3.0/dp_rx.c
++++ b/qca-wifi-host-cmn/dp/wifi3.0/dp_rx.c
+@@ -1186,7 +1186,7 @@
+ {
+ 	struct dp_passthru_radiotap *rtap;
+ 	u16 channel_flags;
+-	u16 freq = READ_ONCE(vdev->pdev->operating_channel.freq);
++	u16 freq = READ_ONCE(vdev->passthrough_rx_freq);
+ 
+ 	if (freq >= 2400 && freq < 2500)
+ 		channel_flags = DP_PASSTHRU_CHAN_2GHZ;
+--- a/qca-wifi-host-cmn/dp/wifi3.0/dp_rx_err.c
++++ b/qca-wifi-host-cmn/dp/wifi3.0/dp_rx_err.c
+@@ -2090,7 +2090,7 @@
+ 	if (trace_count <= 12)
+ 		pr_info("Wonder raw REO RX vdev %u lmac %d len %u freq %u delivery %d\n",
+ 			vdev->vdev_id, *lmac_id, length,
+-			READ_ONCE(vdev->pdev->operating_channel.freq), delivery_status);
++			READ_ONCE(vdev->passthrough_rx_freq), delivery_status);
+ 	goto out;
+ drop:
+ 	dp_rx_nbuf_free(nbuf);
+--- a/qcacld-3.0/core/wma/src/wma_wonder_peer_owner.c
++++ b/qcacld-3.0/core/wma/src/wma_wonder_peer_owner.c
+@@ -1,6 +1,7 @@
+ #include <linux/sched.h>
+ /* SPDX-License-Identifier: ISC */
+ #include "miairdrop_wonder_peer_owner.h"
++#include "miairdrop_wonder_wma_control.h"
+ #ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
+ #include <linux/list.h>
+ #include <linux/mutex.h>
+@@ -161,29 +162,49 @@
+ 	return drained;
+ }
+ 
++/* The caller holds wt_peer_owners_lock through the drain so a new owner
++ * cannot be published while callbacks or borrowers still hold this one. */
++static void wt_peer_owner_destroy(struct wt_peer_owner *owner)
++{
++	list_del(&owner->registry);
++	wt_peer_owner_disable(owner);
++	wait_event(owner->drained, wt_peer_owner_drained(owner));
++	wt_peer_engine_destroy(owner->engine);
++	kfree(owner);
++}
++
++int wt_peer_owner_retire_scope(void *wma, u64 epoch, u32 vdev, u32 generation)
++{
++	struct wt_peer_owner *owner;
++	int ret = -ESTALE;
++
++	mutex_lock(&wt_peer_owners_lock);
++	list_for_each_entry(owner, &wt_peer_owners, registry) {
++		if (owner->wma != wma)
++			continue;
++		if (owner->epoch == epoch && owner->vdev == vdev &&
++		    owner->generation == generation && wt_peer_engine_is_closed(owner->engine)) {
++			wt_peer_owner_destroy(owner);
++			ret = wma_wonder_peer_events_rearm(wma);
++		}
++		break;
++	}
++	mutex_unlock(&wt_peer_owners_lock);
++
++	return ret;
++}
++
+ void wma_wonder_peer_owners_close(void *wma)
+ {
+-	struct wt_peer_owner *owner, *found = NULL;
++	struct wt_peer_owner *owner;
+ 
+ 	mutex_lock(&wt_peer_owners_lock);
+ 	list_for_each_entry(owner, &wt_peer_owners, registry) {
+ 		if (owner->wma == wma) {
+-			list_del(&owner->registry);
+-			found = owner;
++			wt_peer_owner_destroy(owner);
+ 			break;
+ 		}
+ 	}
+-	if (found) wt_peer_owner_disable(found);
+-	/* Serialize a second late close through the entire drain, as the WMA
+-	 * control registry does. Engine callbacks only put/wake; none reenter this
+-	 * registry. HDD borrowers must put before lower teardown, not reopen while
+-	 * holding a borrow needed by this close.
+-	 */
+-	if (found) {
+-		wait_event(found->drained, wt_peer_owner_drained(found));
+-		wt_peer_engine_destroy(found->engine);
+-		kfree(found);
+-	}
+ 	mutex_unlock(&wt_peer_owners_lock);
+ }
+ #endif
+--- a/qcacld-3.0/core/wma/inc/miairdrop_wonder_peer_owner.h
++++ b/qcacld-3.0/core/wma/inc/miairdrop_wonder_peer_owner.h
+@@ -6,10 +6,8 @@
+ struct wt_peer_owner;
+ #ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
+ /* Process context under the caller's live parent/VDEV scope. The registry owns
+- * the initial engine until late WMA close. A returned owner is a separate HDD
+- * borrow, which must be returned before lower teardown waits for its owners.
+- * One fixed VDEV/generation per WMA lifetime; no normal restart is asserted.
+- */
++ * the engine until HDD retires the confirmed VDEV or WMA closes. A returned
++ * owner is a separate HDD borrow that must be put before teardown. */
+ int wt_peer_owner_open(struct device *parent, void *wma, u64 epoch, u32 vdev,
+ 		       u32 generation, struct wt_peer_owner **output);
+ /* Borrow an already registered owner; never create after WMA close removed it. */
+@@ -20,6 +18,8 @@
+  * WMA close would wait for. No owner means the late close already removed it.
+  */
+ int wt_peer_owner_stop_scope(void *wma, u64 epoch, u32 vdev, u32 generation);
++/* Called after normal HDD teardown and a hardware-confirmed VDEV delete. */
++int wt_peer_owner_retire_scope(void *wma, u64 epoch, u32 vdev, u32 generation);
+ void wt_peer_owner_put(struct wt_peer_owner *owner);
+ int wt_peer_owner_submit(struct wt_peer_owner *owner, enum wt_peer_action action,
+ 			 const struct wt_peer_info *info,
+--- a/qcacld-3.0/core/wma/src/wma_wonder_control.c
++++ b/qcacld-3.0/core/wma/src/wma_wonder_control.c
+@@ -140,6 +140,27 @@
+ 	wt_control_put(control);
+ }
+ 
++int wma_wonder_peer_events_rearm(void *owner)
++{
++	struct wt_wma_control *control = wt_control_get(owner);
++	int ret = 0;
++
++	if (!control)
++		return -ENODEV;
++
++	spin_lock_bh(&control->lock);
++	if (control->closing)
++		ret = -ESHUTDOWN;
++	else if (control->peer_sink || !control->peer_events_retired)
++		ret = -EBUSY;
++	else
++		control->peer_events_retired = false;
++	spin_unlock_bh(&control->lock);
++	wt_control_put(control);
++
++	return ret;
++}
++
+ bool wma_wonder_peer_firmware_event(void *owner, enum wt_peer_fw_stage stage,
+ 				    u32 vdev, const u8 mac[6],
+ 				    u32 status, bool has_status)
+--- a/qcacld-3.0/core/wma/inc/miairdrop_wonder_wma_control.h
++++ b/qcacld-3.0/core/wma/inc/miairdrop_wonder_wma_control.h
+@@ -52,6 +52,8 @@
+  * A removed binding cannot be replaced within the same WMA/WMI lifetime.
+  */
+ void wma_wonder_peer_events_unbind(void *owner, struct wt_peer_event_sink *sink);
++/* Release the bind gate after the old sink drained and its VDEV was deleted. */
++int wma_wonder_peer_events_rearm(void *owner);
+ /* Called only by actual WMI event handlers, before ordinary request dequeue.
+  * No token is inferred from the bare firmware event. DELETE has no status.
+  */

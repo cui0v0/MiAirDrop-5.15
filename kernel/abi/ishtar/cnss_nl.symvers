@@ -1,0 +1,3 @@
+0xcd07bd79	cld80211_get_genl_family	cnss_nl	EXPORT_SYMBOL
+0x1a4d338d	deregister_cld_cmd_cb	cnss_nl	EXPORT_SYMBOL
+0x14d2e4b6	register_cld_cmd_cb	cnss_nl	EXPORT_SYMBOL

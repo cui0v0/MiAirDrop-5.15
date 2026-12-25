@@ -1,0 +1,1 @@
+exec -t 4000 bin/fw_select @FW_TOKEN@ @FIRMWARE_PATH@ @FW_SEARCH_DIRS@

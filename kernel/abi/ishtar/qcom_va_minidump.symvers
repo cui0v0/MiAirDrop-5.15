@@ -1,0 +1,4 @@
+0x0fc85ce1	qcom_va_md_add_region	qcom_va_minidump	EXPORT_SYMBOL
+0x36f97954	qcom_va_md_enabled	qcom_va_minidump	EXPORT_SYMBOL
+0xb4371f6f	qcom_va_md_register	qcom_va_minidump	EXPORT_SYMBOL
+0x748f5fc8	qcom_va_md_unregister	qcom_va_minidump	EXPORT_SYMBOL

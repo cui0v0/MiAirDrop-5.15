@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
+*.symvers text eol=lf whitespace=-blank-at-eol
+kernel/patches/series text eol=lf
+module/** text eol=lf

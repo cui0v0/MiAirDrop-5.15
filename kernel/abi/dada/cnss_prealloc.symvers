@@ -1,0 +1,7 @@
+0x9935df72	cnss_deinitialize_prealloc_pool	cnss_prealloc	EXPORT_SYMBOL	
+0x6e55144e	cnss_initialize_prealloc_pool	cnss_prealloc	EXPORT_SYMBOL	
+0xea6fbe98	wcnss_check_pool_lists	cnss_prealloc	EXPORT_SYMBOL	
+0x82956cff	wcnss_pre_alloc_reset	cnss_prealloc	EXPORT_SYMBOL	
+0x64bee726	wcnss_prealloc_check_memory_leak	cnss_prealloc	EXPORT_SYMBOL	
+0xdff15e8a	wcnss_prealloc_get	cnss_prealloc	EXPORT_SYMBOL	
+0x0521fc53	wcnss_prealloc_put	cnss_prealloc	EXPORT_SYMBOL	

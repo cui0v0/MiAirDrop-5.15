@@ -1,0 +1,9 @@
+allow kernel adb_data_file dir { search read open getattr }
+allow kernel system_file dir { search read open getattr }
+allow kernel firmware_file dir { search read open getattr }
+allow kernel firmware_file file { read open getattr map }
+allow kernel firmware_file lnk_file { read getattr }
+allow ueventd adb_data_file dir { search read open getattr }
+allow ueventd system_file dir { search read open getattr }
+allow ueventd firmware_file dir { search read open getattr }
+allow ueventd firmware_file file { read open getattr map }

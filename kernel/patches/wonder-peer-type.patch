@@ -1,0 +1,29 @@
+--- a/qca-wifi-host-cmn/umac/cmn_services/inc/wlan_cmn.h
++++ b/qca-wifi-host-cmn/umac/cmn_services/inc/wlan_cmn.h
+@@ -643,6 +643,7 @@
+  * @WLAN_PEER_RTT_PASN: Ranging PASN peer
+  * @WLAN_PEER_MLO_BRIDGE: MLO Bridge peer
+  * @WLAN_PEER_NAN_PASN: NAN PASN peer
++ * @WLAN_PEER_PASSTHRU: Wonder passthrough peer (Xiaomi stock value 15)
+  */
+ enum wlan_peer_type {
+ 	WLAN_PEER_SELF     = 1,
+@@ -659,6 +660,7 @@
+ 	WLAN_PEER_RTT_PASN = 12,
+ 	WLAN_PEER_MLO_BRIDGE = 13,
+ 	WLAN_PEER_NAN_PASN = 14,
++	WLAN_PEER_PASSTHRU = 15,
+ };
+ 
+ /**
+--- a/qcacld-3.0/core/wma/src/wma_dev_if.c
++++ b/qcacld-3.0/core/wma/src/wma_dev_if.c
+@@ -1947,6 +1947,8 @@ static int wma_get_obj_mgr_peer_type(tp_wma_handle wma, uint8_t vdev_id,
+ 		obj_peer_type = WLAN_PEER_IBSS;
+ 	} else if (wma->interfaces[vdev_id].type == WMI_VDEV_TYPE_NDI) {
+ 		obj_peer_type = WLAN_PEER_NDP;
++	} else if (wma_wonder_response_raw(&wma->interfaces[vdev_id])) {
++		obj_peer_type = WLAN_PEER_PASSTHRU;
+ 	} else {
+ 		wma_err("Couldn't find peertype for type %d and sub type %d",
+ 			 wma->interfaces[vdev_id].type,

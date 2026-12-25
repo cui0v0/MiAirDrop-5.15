@@ -1,0 +1,64 @@
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -58,6 +58,10 @@
+ static bool wonder_hw_ampdu;
+ module_param(wonder_hw_ampdu, bool, 0444);
+ MODULE_PARM_DESC(wonder_hw_ampdu, "Allow firmware automatic Block ACK on the Wonder vdev");
++
++static bool wonder_hw_channel_schedule;
++module_param(wonder_hw_channel_schedule, bool, 0444);
++MODULE_PARM_DESC(wonder_hw_channel_schedule, "Allow firmware channel scheduling for Wonder sessions");
+ 
+ struct hdd_wondertap_component_data {
+ 	u32 version;
+@@ -770,7 +774,8 @@
+ 	if (!handle || !params || !is_valid_ether_addr(params->mac_addr))
+ 		return -EINVAL;
+ 
+-	if (params->amsdu_enable || params->channel_hopping_enable ||
++	if (params->amsdu_enable ||
++	    (params->channel_hopping_enable && !wonder_hw_channel_schedule) ||
+ 	    (params->ampdu_enable && !wonder_hw_ampdu) ||
+ 	    (params->rate_adaptation_enable && !wonder_hw_rate_adaptation))
+ 		return -EOPNOTSUPP;
+@@ -808,6 +813,14 @@
+ 	/* The fresh firmware service must still be present at session start. */
+ 	if ((params->rate_adaptation_enable || params->ampdu_enable) &&
+ 	    !wma_wonder_services_ready(cds_get_context(QDF_MODULE_ID_WMA), BIT(26))) {
++		ret = -EOPNOTSUPP;
++		goto stop_op;
++	}
++
++	/* Service 496 accepts a channel schedule and 509 reports its execution. */
++	if (params->channel_hopping_enable &&
++	    !wma_wonder_services_ready(cds_get_context(QDF_MODULE_ID_WMA),
++				       BIT(16) | BIT(29))) {
+ 		ret = -EOPNOTSUPP;
+ 		goto stop_op;
+ 	}
+@@ -1102,6 +1115,7 @@
+ 	result.raw_bits = nss << 15;
+ 	result.bits.rate_adaptation = wonder_hw_rate_adaptation;
+ 	result.bits.ampdu_aggregation = wonder_hw_ampdu;
++	result.bits.channel_hopping = wonder_hw_channel_schedule;
+ 	result.maximum_channel_switch_time_us = 50000;
+ 	*capability = result;
+ end_op:
+--- a/qcacld-3.0/core/wma/src/wma_wonder_wire.c
++++ b/qcacld-3.0/core/wma/src/wma_wonder_wire.c
+@@ -155,10 +155,11 @@
+ 		const u8 *slot = data + 20 + i * 32;
+ 		struct wt_status_slot *result = &out->status.slots[i];
+ 
+-		result->frequency = wt_get_le32(slot + 4);
+-		result->switch_tsf = wt_get_le32(slot + 8);
+-		result->start_tsf = wt_get_le32(slot + 12);
+-		result->end_tsf = wt_get_le32(slot + 16);
++		/* The first payload word is the role, absent from the host report. */
++		result->frequency = wt_get_le32(slot + 8);
++		result->switch_tsf = wt_get_le32(slot + 12);
++		result->start_tsf = wt_get_le32(slot + 16);
++		result->end_tsf = wt_get_le32(slot + 20);
+ 		result->tx_index = wt_get_le32(slot + 24);
+ 		result->rx_index = wt_get_le32(slot + 28);
+ 	}

@@ -1,0 +1,113 @@
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -23,6 +23,7 @@
+ 
+ #include <linux/android/wondertap.h>
+ #include <linux/etherdevice.h>
++#include <linux/moduleparam.h>
+ #include <linux/mutex.h>
+ #include <linux/netdevice.h>
+ #include <linux/slab.h>
+@@ -49,6 +50,10 @@
+ #include "miairdrop_wonder_station.h"
+ #include "miairdrop_wonder_peer_owner.h"
+ #include "provider_transport.h"
++
++static bool wonder_hw_rate_adaptation;
++module_param(wonder_hw_rate_adaptation, bool, 0444);
++MODULE_PARM_DESC(wonder_hw_rate_adaptation, "Use firmware rate adaptation for Wonder sessions");
+ 
+ struct hdd_wondertap_component_data {
+ 	u32 version;
+@@ -621,6 +626,48 @@
+ }
+ 
+ static int
++hdd_wondertap_prepare_tx_rate(struct hdd_wondertap_instance *instance,
++			     struct hdd_adapter *adapter,
++			     const struct wondertap_init_params *params)
++{
++	const struct wondertap_tx_rate_mask_params *mask = &params->tx_rate_mask;
++	struct wt_rate_mask input = {
++		.preamble = mask->max_preamble,
++		.bandwidth = mask->max_bw,
++		.nss = mask->max_nss,
++		.mcs = mask->max_mcs,
++	};
++	int ret;
++
++	if (!params->rate_adaptation_enable)
++		return hdd_wondertap_apply_and_cache_rate(instance, adapter,
++							  &params->tx_rate);
++
++	if (input.bandwidth > WONDERTAP_RATE_BW_320 ||
++	    input.nss > WONDERTAP_VHT_NSS_MAX || mask->reserved[0] ||
++	    mask->reserved[1])
++		return -EINVAL;
++
++	/* The peer builder also intersects this mask with the live vdev's NSS. */
++	input.bandwidth = min_t(u32, input.bandwidth, instance->bandwidth);
++	ret = wt_rate_mask_encode(&input, &instance->rate_mask);
++	if (ret)
++		return ret;
++	ret = wt_peer_gi_encode(params->tx_rate.gi, &instance->peer_gi);
++	if (ret)
++		return ret;
++
++	/* Leave a new vdev at its default rate policy, as in Xiaomi's
++	 * adaptive-rate branch. Peer association consumes the cached mask.
++	 */
++	instance->rate_cache_ready = true;
++	hdd_info("Wonder rate adaptation selected: vdev %u preamble %u bw %u nss %u max_mcs %u",
++		 adapter->deflink->vdev_id, input.preamble, input.bandwidth,
++		 input.nss, input.mcs);
++	return 0;
++}
++
++static int
+ hdd_wondertap_map_bandwidth(enum wondertap_rate_bw bandwidth,
+ 			    enum phy_ch_width *ch_width)
+ {
+@@ -719,8 +766,9 @@
+ 	if (!handle || !params || !is_valid_ether_addr(params->mac_addr))
+ 		return -EINVAL;
+ 
+-	if (params->rate_adaptation_enable || params->amsdu_enable ||
+-	    params->ampdu_enable || params->channel_hopping_enable)
++	if (params->amsdu_enable || params->ampdu_enable ||
++	    params->channel_hopping_enable ||
++	    (params->rate_adaptation_enable && !wonder_hw_rate_adaptation))
+ 		return -EOPNOTSUPP;
+ 	*handle = NULL;
+ 	ret = hdd_wondertap_provider_op_begin(&provider, false);
+@@ -752,6 +800,13 @@
+ 	ret = osif_psoc_sync_op_start(hdd_ctx->parent_dev, &psoc_sync);
+ 	if (ret)
+ 		goto restart_idle;
++
++	/* The fresh firmware service must still be present at session start. */
++	if (params->rate_adaptation_enable &&
++	    !wma_wonder_services_ready(cds_get_context(QDF_MODULE_ID_WMA), BIT(26))) {
++		ret = -EOPNOTSUPP;
++		goto stop_op;
++	}
+ 
+ 	instance = kzalloc(sizeof(*instance), GFP_KERNEL);
+ 	if (!instance) {
+@@ -810,7 +865,7 @@
+ 		goto destroy_intf;
+ 	instance->bandwidth = params->channel.bandwidth;
+ 
+-	ret = hdd_wondertap_apply_and_cache_rate(instance, adapter, &params->tx_rate);
++	ret = hdd_wondertap_prepare_tx_rate(instance, adapter, params);
+ 	if (ret)
+ 		goto destroy_intf;
+ 
+@@ -1024,6 +1079,7 @@
+ 		goto end_op;
+ 	}
+ 	result.raw_bits = nss << 15;
++	result.bits.rate_adaptation = wonder_hw_rate_adaptation;
+ 	result.maximum_channel_switch_time_us = 50000;
+ 	*capability = result;
+ end_op:

@@ -1,0 +1,83 @@
+. "${MODDIR:-.}/profile.sh"
+
+# ==================== 集中配置块（未来升级适配优先改这里） ====================
+# 小米互传包名、Binder 服务名、最低版本门槛（只设下限、永不设上限以兼容未来 App 更新）。
+PACKAGE='com.miui.mishare.connectivity'
+INSTANCE='com.domestic.xoscomm.IDomesticXOsComm/default'
+MISHARE_MIN_VERSION_CODE=50404
+
+# XOS 引擎：'builtin'（包内 xos_bridge 内置 AWDL 引擎，0 修改上游代码），
+# 或外部引擎动态库绝对路径（传给 xos_bridge --probe / --serve 的 LIBRARY 参数，走 dlopen）。
+XOS_ENGINE='builtin'
+
+# 热切换后加载替换驱动与 wonder.ko 的参数。
+WONDER_PARAMS='runtime_stage=2 tx_enabled=1 physical_name=wondertap0'
+# 是否启用 ishtar cnss2 fw_mem 释放（替换更大体积固件时强烈建议保持 1）。
+MHIFIX_ENABLE=1
+# 首次完整成功（state/last_success 存在）后，后续开机默认自动启用 MiAirDrop，
+# 无需每次手动 touch arm；设为 0 可恢复“仅手动 arm 单次测试”的休眠语义。
+AUTO_ENABLE_AFTER_SUCCESS=1
+
+# KernelSU 管理端命令（兼容 /data/adb/ksud 与 /data/adb/ksu/bin/ksud 两种布局）。
+if [ -z "${KSUD:-}" ]; then
+    if [ -x /data/adb/ksud ]; then KSUD=/data/adb/ksud
+    elif [ -x /data/adb/ksu/bin/ksud ]; then KSUD=/data/adb/ksu/bin/ksud
+    else KSUD=ksud
+    fi
+fi
+
+# 原厂固件文件在磁盘上的绝对目录（永不修改，只在失败回滚时从这里重新加载原厂 ko）。
+STOCK_KO_PATHS='/vendor/lib/modules/qca_cld3_kiwi_v2.ko /vendor_dlkm/lib/modules/qca_cld3_kiwi_v2.ko'
+STOCK_MODPROBE_DIR='/vendor/lib/modules'
+# ==============================================================================
+
+FIRMWARE_PATH="$MODDIR/firmware/$FW_TOKEN"
+FW_SHA256=@FW_SHA256@
+STATE=$MODDIR/state
+LOGDIR=$MODDIR/logs
+
+# 允许高级用户在 $MODDIR/custom.conf 中覆盖以上任意变量（例如临时测试其它版本
+# amss20.bin 所在的目录 FW_OVERRIDE_FW_DIR、其它 XOS_ENGINE 或包名变化）。
+[ ! -f "$MODDIR/custom.conf" ] || . "$MODDIR/custom.conf"
+
+# 本次开机是否允许启用：存在手动一次授权文件 arm，或曾经成功过且默认启用已开启。
+# 首次安装仍默认休眠；首次成功跑通到 READY 后会写入 state/last_success，之后
+# 每次开机自动启用（若要回到纯原厂，在 KernelSU 中停用模块或 touch disable）。
+is_armed() {
+    [ -e "$MODDIR/arm" ] && return 0
+    [ "${AUTO_ENABLE_AFTER_SUCCESS:-1}" = 1 ] && [ -s "$STATE/last_success" ]
+}
+
+finish_boot_step() {
+    step_exit=$?
+    printf '%s_EXIT=%s\n' "$1" "$step_exit"
+    if [ "$step_exit" != 0 ]; then
+        touch "$MODDIR/disable"
+        rm -f "$MODDIR/arm" "$STATE/attempted"
+    fi
+    sync
+}
+
+check_platform() {
+    [ "$(getprop ro.hardware)" = qcom ] || {
+        printf '%s\n' '仅支持高通平台（ro.hardware=qcom）。' >&2
+        return 1
+    }
+    for requirement in $PLATFORM_PROPS; do
+        property=${requirement%%=*}
+        expected=${requirement#*=}
+        [ "$(getprop "$property")" = "$expected" ] || {
+            printf '%s\n' "设备平台不匹配：需要 ${property}=${expected}，当前为 $(getprop "$property")。" >&2
+            return 1
+        }
+    done
+    kernel_series=$(printf '%s' "$KERNEL_SERIES" | sed 's/[.]/[.]/g')
+    uname -r | grep -Eq "^${kernel_series}[.][0-9]+([-+].*)?$" || {
+        printf '%s\n' "仅支持 $KERNEL_SERIES.x 内核。" >&2
+        return 1
+    }
+    if [ -n "${KERNEL_RELEASE:-}" ] && [ "$(uname -r)" != "$KERNEL_RELEASE" ]; then
+        printf '%s\n' "内核版本不匹配：profile 固定为 ${KERNEL_RELEASE}，当前为 $(uname -r)。" >&2
+        return 1
+    fi
+}

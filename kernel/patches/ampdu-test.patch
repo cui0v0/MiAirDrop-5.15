@@ -1,0 +1,112 @@
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -54,6 +54,10 @@
+ static bool wonder_hw_rate_adaptation;
+ module_param(wonder_hw_rate_adaptation, bool, 0444);
+ MODULE_PARM_DESC(wonder_hw_rate_adaptation, "Use firmware rate adaptation for Wonder sessions");
++
++static bool wonder_hw_ampdu;
++module_param(wonder_hw_ampdu, bool, 0444);
++MODULE_PARM_DESC(wonder_hw_ampdu, "Allow firmware automatic Block ACK on the Wonder vdev");
+ 
+ struct hdd_wondertap_component_data {
+ 	u32 version;
+@@ -766,8 +770,8 @@
+ 	if (!handle || !params || !is_valid_ether_addr(params->mac_addr))
+ 		return -EINVAL;
+ 
+-	if (params->amsdu_enable || params->ampdu_enable ||
+-	    params->channel_hopping_enable ||
++	if (params->amsdu_enable || params->channel_hopping_enable ||
++	    (params->ampdu_enable && !wonder_hw_ampdu) ||
+ 	    (params->rate_adaptation_enable && !wonder_hw_rate_adaptation))
+ 		return -EOPNOTSUPP;
+ 	*handle = NULL;
+@@ -802,7 +806,7 @@
+ 		goto restart_idle;
+ 
+ 	/* The fresh firmware service must still be present at session start. */
+-	if (params->rate_adaptation_enable &&
++	if ((params->rate_adaptation_enable || params->ampdu_enable) &&
+ 	    !wma_wonder_services_ready(cds_get_context(QDF_MODULE_ID_WMA), BIT(26))) {
+ 		ret = -EOPNOTSUPP;
+ 		goto stop_op;
+@@ -868,6 +872,23 @@
+ 	ret = hdd_wondertap_prepare_tx_rate(instance, adapter, params);
+ 	if (ret)
+ 		goto destroy_intf;
++
++	if (params->ampdu_enable) {
++		struct dev_set_param ba = {
++			.param_id = wmi_vdev_param_set_ba_mode,
++			.param_value = 0, /* WMI_VDEV_PARAM_BA_MODE: automatic ADDBA */
++		};
++
++		status = wma_send_multi_pdev_vdev_set_params(MLME_VDEV_SETPARAM,
++							     adapter->deflink->vdev_id,
++							     &ba, 1);
++		if (QDF_IS_STATUS_ERROR(status)) {
++			ret = qdf_status_to_os_return(status);
++			goto destroy_intf;
++		}
++		hdd_info("Wonder automatic Block ACK requested for vdev %u",
++			 adapter->deflink->vdev_id);
++	}
+ 
+ 	ret = hdd_wondertap_peer_open(instance, adapter);
+ 	if (ret)
+@@ -1080,6 +1101,7 @@
+ 	}
+ 	result.raw_bits = nss << 15;
+ 	result.bits.rate_adaptation = wonder_hw_rate_adaptation;
++	result.bits.ampdu_aggregation = wonder_hw_ampdu;
+ 	result.maximum_channel_switch_time_us = 50000;
+ 	*capability = result;
+ end_op:
+--- a/qca-wifi-host-cmn/dp/wifi3.0/dp_tx.c
++++ b/qca-wifi-host-cmn/dp/wifi3.0/dp_tx.c
+@@ -6680,6 +6680,36 @@
+ }
+ #endif
+ 
++#ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
++static void dp_wonder_qos_trace(struct dp_soc *soc, struct dp_tx_desc_s *desc,
++				const struct hal_tx_completion_status *ts)
++{
++	static qdf_atomic_t samples;
++	struct dp_vdev *vdev;
++	qdf_nbuf_t nbuf = desc->nbuf;
++	const u8 *frame = nbuf->data;
++
++	/* Limit the probe to individual QoS data frames on the AWDL vdev. */
++	if (qdf_nbuf_is_nonlinear(nbuf) || qdf_nbuf_len(nbuf) < 26 ||
++	    (frame[0] & 0xfc) != 0x88 || (frame[1] & 3) || (frame[4] & 1))
++		return;
++
++	vdev = dp_vdev_get_ref_by_id(soc, desc->vdev_id, DP_MOD_ID_CDP);
++	if (!vdev)
++		return;
++	if (vdev->opmode == wlan_op_mode_passthrough &&
++	    qdf_atomic_inc_return(&samples) <= 1024) {
++		u16 sequence = (frame[22] >> 4) | (frame[23] << 4);
++
++		pr_info("Wonder QoS completion vdev=%u peer=%u tid=%u seq=%u id=%u ppdu=%u tsf=%u status=%u src=%u valid=%u mcs=%u bw=%u amsdu=%u\n",
++			desc->vdev_id, ts->peer_id, ts->tid, sequence,
++			desc->id, ts->ppdu_id, ts->tsf, ts->status, ts->release_src,
++			ts->valid, ts->mcs, ts->bw, ts->msdu_part_of_amsdu);
++	}
++	dp_vdev_unref_delete(soc, vdev, DP_MOD_ID_CDP);
++}
++#endif
++
+ void dp_tx_comp_process_tx_status(struct dp_soc *soc,
+ 				  struct dp_tx_desc_s *tx_desc,
+ 				  struct hal_tx_completion_status *ts,
+@@ -6701,6 +6731,7 @@
+ 
+ #ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
+ 	dp_wonder_tx_trace(soc, tx_desc, 3, ts->status);
++	dp_wonder_qos_trace(soc, tx_desc, ts);
+ #endif
+ 	length = dp_tx_get_pkt_len(tx_desc);
+ 
