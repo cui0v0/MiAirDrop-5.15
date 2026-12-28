@@ -38,7 +38,6 @@
 #include "wonder_nl.h"
 #include "wonder_ven_cmd.h"
 
-#define WIFI_IFNAME "wlan0"
 #define SLOTS AWDL_CHANSEQ_LENGTH
 #define EAW_TU 64
 #define RESEND_US 1000000
@@ -78,23 +77,60 @@ static bool conflicts(uint32_t sta_freq) {
 	/* 2.4 GHz runs on the other MAC (DBS); the AWDL block itself is shared. */
 	if (sta_freq < 4900 || sta_freq == hop.awdl_freq)
 		return false;
-	/* On dada the 5 GHz AWDL master is 44 (36-48) or 149 (149-161). */
-	if (hop.awdl_freq == 5220)
-		return sta_freq < 5180 || sta_freq > 5240;
-	if (hop.awdl_freq == 5745)
-		return sta_freq < 5745 || sta_freq > 5805;
+	/* On ishtar the provider treats any different primary channel on the
+	 * same MAC (including another channel in the same 80 MHz block) as MCC
+	 * and rejects the Wonder tap unless channel hopping is enabled. */
 	return true;
+}
+
+/*
+ * The radio is shared with a Wi-Fi STA (wlan0/wlan1) or, when the phone is a
+ * hotspot with no STA connected, with the SoftAP interface (wlan2). Scan the
+ * wlan* interfaces for a live conflicting channel instead of assuming wlan0.
+ */
+static int find_wifi_iface(uint32_t *freq) {
+	struct if_nameindex *ifs = if_nameindex();
+	int conflict_index = 0, other_index = 0;
+	uint32_t conflict_freq = 0, other_freq = 0;
+
+	*freq = 0;
+	if (!ifs)
+		return 0;
+	for (struct if_nameindex *p = ifs; p->if_index; p++) {
+		if (strncmp(p->if_name, "wlan", 4) != 0)
+			continue;
+		uint32_t f = wnl_get_iface_freq(p->if_index);
+		if (!f)
+			continue;
+		if (conflicts(f)) {
+			conflict_index = p->if_index;
+			conflict_freq = f;
+			break;
+		}
+		if (!other_index) {
+			other_index = p->if_index;
+			other_freq = f;
+		}
+	}
+	if_freenameindex(ifs);
+	if (conflict_index) {
+		*freq = conflict_freq;
+		return conflict_index;
+	}
+	*freq = other_freq;
+	return other_index;
 }
 
 bool hopping_wanted(int wlan_ifindex, uint32_t awdl_freq) {
 	memset(&hop, 0, sizeof(hop));
 	hop.wlan_ifindex = wlan_ifindex;
 	hop.awdl_freq = awdl_freq;
-	hop.wifi_ifindex = if_nametoindex(WIFI_IFNAME);
 	hop.active = awdl_freq >= 5000;
-	if (awdl_freq < 5000 || !hop.wifi_ifindex)
+	if (awdl_freq < 5000)
 		return false;
-	hop.sta_freq = wnl_get_iface_freq(hop.wifi_ifindex);
+	hop.wifi_ifindex = find_wifi_iface(&hop.sta_freq);
+	if (!hop.wifi_ifindex)
+		return false;
 	hop.conflict = conflicts(hop.sta_freq) && hopping_test != 2;
 	return hop.conflict && wnl_channel_hopping_supported(wlan_ifindex);
 }
@@ -194,11 +230,8 @@ static void follow_wifi(uint64_t now) {
 	char value[PROP_VALUE_MAX] = "";
 	if (__system_property_get("debug.miairdrop.xos_hoptest", value) > 0)
 		hopping_test = atoi(value); /* research switch, also while running */
-	if (!hop.wifi_ifindex)
-		hop.wifi_ifindex = if_nametoindex(WIFI_IFNAME);
-	uint32_t sta = hop.wifi_ifindex ? wnl_get_iface_freq(hop.wifi_ifindex) : 0;
-	if (!sta)
-		hop.wifi_ifindex = if_nametoindex(WIFI_IFNAME); /* wlan0 may be recreated */
+	uint32_t sta = 0;
+	hop.wifi_ifindex = find_wifi_iface(&sta);
 	bool conflict = conflicts(sta) && hopping_test != 2;
 	if (conflict == hop.conflict) {
 		hop.flips = 0;

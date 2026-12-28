@@ -207,6 +207,8 @@ def verify_provider_load(controller, profile):
     assert 'module_param(wonder_dual_sta, bool, 0644);' in apply
     assert 'sta_cnt == 2 && !wonder_dual_sta &&' in apply
     assert 'sta_cnt > 2 ||' in apply
+    assert 'ishtar: unpopulated SAP+PASSTHRU PCL' in apply
+    assert "mode == PM_PASSTHRU_MODE && pcl == PM_MAX_PCL_TYPE" in apply
     assert profile['DRIVER_MODULE'] == 'kiwi_v2'
     assert '/system/bin/rmmod "$DRIVER_MODULE"' in controller
     quiet = controller[controller.index('phase=QUIET_WLAN'):]
@@ -280,6 +282,21 @@ def verify_tun_dad():
     dns = body.index('disable_ipv6_dad(dev);')
     assert dns < body.index('SIOCSIFHWADDR') < body.index('IFF_UP'), \
         'DAD must be disabled after TUNSETIFF and before the interface is brought up'
+
+
+def verify_hotspot_hopping():
+    source = (ROOT / 'xos_engine/android/hopping.c').read_text(encoding='utf-8')
+    # The SoftAP interface (wlan2) is the only live 5 GHz link while a hotspot
+    # runs; hopping must follow whichever wlan* interface conflicts, not wlan0.
+    assert 'static int find_wifi_iface(uint32_t *freq)' in source
+    assert 'if_nameindex()' in source and 'strncmp(p->if_name, "wlan", 4)' in source
+    assert 'hop.wifi_ifindex = find_wifi_iface(&hop.sta_freq);' in source
+    assert 'hop.wifi_ifindex = find_wifi_iface(&sta);' in source
+    assert 'WIFI_IFNAME' not in source
+    # The S24 provider calls any differing primary channel on the same MAC
+    # MCC; a 5 GHz SoftAP channel inside the same 80 MHz block must conflict.
+    assert 'if (hop.awdl_freq == 5745)' not in source
+    assert 'sta_freq < 4900 || sta_freq == hop.awdl_freq' in source
 
 
 def verify_vht_rx_ini(controller, profile):
@@ -751,6 +768,7 @@ def verify_scripts(files, profile):
     verify_install(files, profile)
     verify_tx_amsdu_switch()
     verify_tun_dad()
+    verify_hotspot_hopping()
     verify_vht_rx_ini(controller, profile)
     verify_service_readiness(controller)
     verify_service_guard(service, controller, files)

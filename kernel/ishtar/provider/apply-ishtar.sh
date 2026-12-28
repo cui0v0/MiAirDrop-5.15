@@ -96,6 +96,28 @@ if "wonder_dual_sta" not in load(wt):
         "\t    (sta_cnt == 2 && !wonder_dual_sta &&\n"
         "\t     policy_mgr_is_non_ml_sta_present(hdd_ctx->psoc))) {\n")
 
+# 9. Android hotspot (SAP) with no STA: the second-connection PCL tables have
+#    no SAP + PASSTHRU row (all PM_MAX_PCL_TYPE), so policy_mgr_get_pcl()
+#    fails with "pcl is invalid" and wlan_hdd_start_wondertap_intf() rejects
+#    the Wonder tap with -EPERM. Treat that unpopulated row as "no PCL
+#    restriction" for PASSTHRU only; every later check (new home channel,
+#    MCC + channel hopping, SAP concurrency) still applies.
+pcl = "components/cmn_services/policy_mgr/src/wlan_policy_mgr_pcl.c"
+if "ishtar: unpopulated SAP+PASSTHRU PCL" not in load(pcl):
+    sub(pcl,
+        "\t/* once the PCL enum is obtained find out the exact channel list with\n"
+        "\t * help from sme_get_cfg_valid_channels\n"
+        "\t */\n"
+        "\tstatus = policy_mgr_get_channel_list(psoc, pcl, mode, pcl_channels,\n",
+        "\t/* ishtar: unpopulated SAP+PASSTHRU PCL: allow Wonder tap with SAP */\n"
+        "\tif (mode == PM_PASSTHRU_MODE && pcl == PM_MAX_PCL_TYPE)\n"
+        "\t\tpcl = PM_NONE;\n"
+        "\n"
+        "\t/* once the PCL enum is obtained find out the exact channel list with\n"
+        "\t * help from sme_get_cfg_valid_channels\n"
+        "\t */\n"
+        "\tstatus = policy_mgr_get_channel_list(psoc, pcl, mode, pcl_channels,\n")
+
 for rel, new_text in edited.items():
     p = q / rel
     if p.read_text(encoding="utf-8") != new_text:

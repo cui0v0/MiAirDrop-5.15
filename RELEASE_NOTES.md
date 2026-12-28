@@ -1,5 +1,35 @@
 # MiAirDrop 5.15 — Release Notes
 
+## 2026.12.28.2（versionCode `2026122802`）
+
+在 `2026.12.25.1` 基础上修复「未连接 Wi-Fi 开启系统热点后 AirDrop 无法收发」的问题，针对小米 13 Ultra（`ishtar`，5.15.197）。LSPosed 模块与 `xos_bridge` 仍保持上游 0 修改。
+
+### 修复内容
+
+- **热点 + Wonder tap 共存（provider PCL）**：已有 SoftAP 时，S24 `policy_mgr_get_pcl()` 在 `PM_PASSTHRU_MODE` 下返回 `PM_MAX_PCL_TYPE`，`policy_mgr_allow_concurrency` 报 `pcl is invalid` 并返回 `-EPERM`，导致 `wonder0` 无法创建。`kernel/ishtar/provider/apply-ishtar.sh` 仅在 `mode == PM_PASSTHRU_MODE && pcl == PM_MAX_PCL_TYPE` 时将 PCL 回退为 `PM_NONE`。
+- **5GHz 热点/异频 Wi-Fi 信道跳频（`xos_engine/android/hopping.c`）**：provider 对同一 MAC 上任意不同主频（即使同一 80MHz 块）按 MCC 处理，未启用 channel hopping 时报 `STA MCC, CH hopping disabled`（`-22`），`wonder0` 启动失败；上游 `hopping.c` 只检查 `wlan0`，而热点接口是 `wlan2`。改为 `find_wifi_iface()` 扫描所有 `wlan*`，`conflicts()` 将任何不同于 AWDL 5745 的 5/6GHz 主频视为冲突，自动启用 provider 的跳频调度。
+
+### 真机验证（2026-12-28，小米互传 5.5.2 / 50502）
+
+- 2.4GHz 热点（ch11）+ Wi-Fi 开启未连接：`wonder0` / `xos0` 在线，`AirDropServer` 绑定 `xos0`，`NsdAdvertiser` 注册 `_airdrop._tcp`，`XosEngine` 输出 `mdns bridge: own AirDrop records ptr=1 srv=1`。
+- 5GHz 热点强制 5765MHz（20MHz）+ Wi-Fi 开启未连接：无 `STA MCC` / `-22`，`wlan_hdd_wondertap_set_chan_sched` 持续 16 信道跳频调度，`wonder0` / `xos0` 在线，`AirDropServer` 绑定，mDNS 正常，并收到 AWDL 对端帧（`add peer`）。
+- 5GHz 热点自动 5745MHz：正常启动（与 AWDL 同频无需跳频）。
+- 普通 5GHz STA（`TP-LINK_5G_EA57`，ch40 / 5200MHz）+ Wi-Fi 已连接：`channel hopping: AWDL 5745 MHz shares the radio with Wi-Fi 5200 MHz`，跳频调度正常，AirDrop 接收与 mDNS 正常。
+- 已知限制：若 Wi-Fi 开关本身完全关闭再开热点，小米互传 App 层（`WifiConflictManager` / `AwdlManager`）判定 `WiFi radio off` 并停止 XOS，第三方 LSPosed 模块也会 defer；此时保持 Wi-Fi 开关开启（无需连接任何网络）即可正常工作。
+
+### 产物与校验
+
+| 产物 | SHA-256 |
+| --- | --- |
+| `out/MiAirDrop-2026.12.28.2.zip` | `b4b3ec7cf90af1af319c705fb76c9448db811e2728ab6869a987eae074d1e327` |
+| `out/kmods/qca_cld3_kiwi_v2.ko`（S24 provider，内部名 `kiwi_v2`） | `dbc226c96a1565f2f3f48e560ce9a05eaa790fe002022b47d9df6a46e35f6c32` |
+| `out/kmods/wonder.ko`（Wonder 消费者） | `58e56a9c1a9c8830c30c6fe1f2a4697ee69469b8c58f63959c550627a6c746ba` |
+| `out/kmods/mhifix.ko`（`cnss2` `fw_mem` 释放） | `8ff1f963bbacd87945529527fbf038624684038a5dd569b9995c0f11c7d3e895` |
+| `amss20.bin`（S24 `S928BXXU6EZIF`，6,447,168 字节） | `37d409044902fb5e4eb47aff5c543adb0dfd6a56e4e38ff723feb823bc8b522f` |
+
+- `python3 -B tools/verify.py out/MiAirDrop-2026.12.28.2.zip` → PASS；`python3 -B tools/build.py --test-only` → PASS。
+- 该 ZIP 已在真机安装并保留 `state/last_success` 自动启用，启动约 60 s 到达 `READY READY_OK`。
+
 ## 2026.12.25.1（versionCode `2026122501`）
 
 首个公开发布版：面向 **小米 13 Ultra（`ishtar`，2304FPN6DC）**、SM8550 `kalama`、`kiwi_v2` 的 **Android 13 / 5.15 内核** KernelSU 模块，将上游 MiAirDrop 6.6 的 AirDrop（AWDL + XOS）能力带到 5.15 机型。LSPosed 模块沿用上游，0 修改。
