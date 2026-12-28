@@ -113,12 +113,12 @@ S24 官方固件 amss20.bin（S928BXXU6EZIF，SHA-256 37d409044902fb5e…）+ �
 
 ```sh
 ./tools/build-ishtar-kmods.sh \
-  --boot-img /Users/cui0v0/Documents/编程/MiAirDrop-5.15/miairdrop-blobs/boot.img \
-  --stock-ko-dir /Users/cui0v0/Documents/编程/MiAirDrop-5.15/miairdrop-driver \
+  --boot-img <父目录>/miairdrop-blobs/boot.img \
+  --stock-ko-dir <父目录>/miairdrop-driver \
   --out-dir "$PWD/out/kmods"
 ```
 
-脚本自动完成：下载/解压匹配内核 commit 的 GKI 源码与 clang `r450784e`（仅首次），稀疏克隆三星 `bushman74/SM-S928B-Kernel` 的相关 WLAN 源码目录，应用 `kernel/ishtar/provider/apply-ishtar.sh`（幂等、保留 mtime），构建严格 `Module.symvers`，编译三个模块、`llvm-strip --strip-debug` 并逐项断言模块名、vermagic 尾部与符号 CRC。macOS 下的 `<elf.h>` 缺失与 hostprog 兼容问题已在 `kernel/ishtar/provider/macos-include` 及脚本内解决。参数说明可运行 `./tools/build-ishtar-kmods.sh --help` 查看。
+脚本自动完成：下载/解压匹配内核 commit 的 GKI 源码与 clang `r450784e`（仅首次），稀疏克隆三星 `bushman74/SM-S928B-Kernel` 的相关 WLAN 源码目录，应用 `kernel/ishtar/provider/apply-ishtar.sh`（幂等、保留 mtime），构建严格 `Module.symvers`，编译三个模块、`llvm-strip --strip-debug` 并逐项断言模块名、vermagic 尾部与符号 CRC。macOS 下的 `<elf.h>` 缺失与 hostprog 兼容问题已在 `kernel/ishtar/provider/macos-include` 及脚本内解决。参数说明可运行 `./tools/build-ishtar-kmods.sh --help` 查看。其中 `<父目录>` 指本仓库所在目录的上一级。
 
 ### 4.2 打包 KernelSU ZIP（需 Android NDK `30.0.16138531`）
 
@@ -126,7 +126,7 @@ S24 官方固件 amss20.bin（S928BXXU6EZIF，SHA-256 37d409044902fb5e…）+ �
 python3 -B tools/build.py --test-only
 python3 -B tools/build.py \
   --kmods "$PWD/out/kmods" \
-  --blobs /Users/cui0v0/Documents/编程/MiAirDrop-5.15/MiAirDrop-2026.12.21.8/firmware
+  --blobs <父目录>/MiAirDrop-2026.12.21.8/firmware
 python3 -B tools/verify.py out/MiAirDrop-2026.12.29.3.zip
 ```
 
