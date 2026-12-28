@@ -66,14 +66,27 @@ int main()
         assert(session.stop());
         assert(backend.stops == 2 && session.status() == "STOPPED");
     }
-    {   // A failed native start requires verified cleanup before retry.
+    {   // A failed native start cleans up and returns to idle when verified.
         FakeBackend backend;
         backend.start_result = 1;
         Session session(backend);
         assert(session.start(1, 6).error == EIO);
-        assert(session.owns_resources() && backend.stops == 0);
+        assert(!session.owns_resources() && session.status() == "STOPPED");
+        assert(backend.stops == 1 && backend.finishes == 1);
+        backend.start_result = 0;
+        assert(session.start(2, 6));
+        assert(backend.starts == 2);
+    }
+    {   // Unconfirmed cleanup after a failed start stays quarantined.
+        FakeBackend backend;
+        backend.start_result = 1;
+        backend.stop_result = -1;
+        Session session(backend);
+        assert(session.start(1, 6).error == EIO);
+        assert(session.owns_resources());
         assert(session.start(2, 6).error == EBUSY);
-        assert(session.stop() && !session.owns_resources() && backend.finishes == 1);
+        backend.stop_result = 0;
+        assert(session.stop() && !session.owns_resources());
         backend.start_result = 0;
         assert(session.start(2, 6));
         assert(backend.starts == 2);

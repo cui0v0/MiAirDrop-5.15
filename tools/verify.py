@@ -132,7 +132,7 @@ pm() { printf '%s\n' "$*" >>pm.log; return "$GRANT_RC"; }
         with TemporaryDirectory() as directory:
             root = Path(directory)
             write_file(root, 'disable', '')  # installer must remove a prior disable marker
-            write_file(root, 'arm', '')
+            write_file(root, 'arm', 'stale\n')
             write_file(root, 'state/attempted', 'stale\n')
             write_file(root, 'firmware_sepolicy.rule', firmware_rule)
             install_config(root, files, f'KERNEL_RELEASE={pin_release}')
@@ -153,7 +153,8 @@ pm() { printf '%s\n' "$*" >>pm.log; return "$GRANT_RC"; }
             assert result.returncode == expected_rc, (case, result.returncode, result.stdout, result.stderr)
             assert 'UNEXPECTED_QUERY' not in result.stderr, result.stderr
             succeeded = allowed and grant_rc == 0
-            assert ('安装完成（默认休眠' in result.stdout) == succeeded, (case, result.stdout)
+            assert ('安装完成，重启后将自动启用' in result.stdout) == succeeded, (case, result.stdout)
+            assert 'su -c' not in result.stdout, (case, result.stdout)
             assert (root / 'sepolicy.rule').exists() == (allowed), (case, result.stdout, result.stderr)
             # sepolicy.rule is written before pm grant, so only assert its content on success.
             if succeeded:
@@ -164,14 +165,16 @@ pm() { printf '%s\n' "$*" >>pm.log; return "$GRANT_RC"; }
                 assert f'platform_app_{target_sdk} ' in (root / 'sepolicy.rule').read_text()
                 assert 'permissions.log' and (root / 'permissions.log').exists()
                 assert 'android.permission.NETWORK_FACTORY' in (root / 'pm.log').read_text()
-            # Default dormant: never leave arm/attempted/disable behind on success.
+            # Installer arms the first boot itself; disable/attempted are cleared.
             if succeeded:
-                for marker in ('disable', 'arm', 'state/attempted'):
+                for marker in ('disable', 'state/attempted'):
                     assert not (root / marker).exists(), (case, marker)
+                assert (root / 'arm').read_text() == '', (case, (root / 'arm').read_text())
             # Stock firmware path is never touched during install.
             assert 'firmware_class/parameters/path' not in customize.replace(
                 'cat /sys/module/firmware_class/parameters/path', '')
             assert 'fw_select' not in customize and 'preinit' not in customize
+            assert 'su -c' not in customize and '手动启用' not in customize
             # Never hardcode platform_app_36 or ro.product.device in installer logic.
             assert 'platform_app_36' not in customize and 'ro.product.device' not in customize
 
@@ -209,6 +212,17 @@ def verify_provider_load(controller, profile):
     assert 'sta_cnt > 2 ||' in apply
     assert 'ishtar: unpopulated SAP+PASSTHRU PCL' in apply
     assert "mode == PM_PASSTHRU_MODE && pcl == PM_MAX_PCL_TYPE" in apply
+    # Wonder AST peer override + rate adaptation switch (wxx 878154c port).
+    assert 'static bool wonder_ast_override = true;' in apply
+    assert 'module_param(wonder_ast_override, bool, 0644);' in apply
+    assert 'module_param_cb(wonder_ast_overrides' in apply
+    assert 'static bool wonder_rate_adaptation;' in apply
+    assert 'module_param(wonder_rate_adaptation, bool, 0644);' in apply
+    assert '!READ_ONCE(wonder_rate_adaptation)' in apply
+    assert 'firmware rate adaptation nss' in apply
+    assert 'dp_tx_wonder_peer_ast' in apply
+    assert 'ast_hash: HW AST hash for link peers' in apply
+    assert 'Initialize the link AST before making peer_id visible to TX.' in apply
     assert profile['DRIVER_MODULE'] == 'kiwi_v2'
     assert '/system/bin/rmmod "$DRIVER_MODULE"' in controller
     quiet = controller[controller.index('phase=QUIET_WLAN'):]
@@ -273,6 +287,31 @@ int main(void) {
         subprocess.run([str(binary)], check=True)
 
 
+def verify_wonder_rate_adaptation():
+    engine = (ROOT / 'xos_engine/android/engine.c').read_text(encoding='utf-8')
+    for prop in ('debug.miairdrop.xos_mcs', 'debug.miairdrop.xos_preamble',
+                 'debug.miairdrop.xos_gi'):
+        assert prop in engine, prop
+    assert 'io_tx_mcs = -1;' in engine
+    io = (ROOT / 'xos_engine/android/io.c').read_text(encoding='utf-8')
+    assert 'int io_tx_mcs = -1;' in io
+    body = io[io.index('static int configure_wonder('):io.index('static int open_wlan(')]
+    assert body.count('wnl_set_tx_rate_mask(') == 1
+    assert 'WONDER_VEN_ATTR_FIXED_TX_RATE_BW_80, 2, 9)' in body
+    up = io[io.index('err = set_if_flags(wlan, IFF_UP);'):]
+    post = up[:up.index('err = link_ether_addr_get')]
+    # Re-send the VHT MCS 9 mask after IFF_UP to replace the driver's own ceiling.
+    assert 'wnl_set_tx_rate_mask(' in post and 'io_wlan_channel > 14' in post
+    nl = (ROOT / 'xos_engine/android/wonder_nl.c').read_text(encoding='utf-8')
+    assert 'WONDER_VEN_SUBCMD_SET_TX_RATE_TEST' in nl
+    assert 'WONDER_VEN_ATTR_TX_RATE_TEST_MCS' in nl
+    nl_h = (ROOT / 'xos_engine/android/wonder_nl.h').read_text(encoding='utf-8')
+    assert 'int wnl_set_tx_rate_mask(' in nl_h
+    wonder = (ROOT / 'kernel/wonder/wondertap_internal.h').read_text(encoding='utf-8')
+    assert '#define WONDERTAP_RA_MAX_MCS 9' in wonder
+    assert '#define WONDERTAP_RA_MAX_MCS 7' not in wonder
+
+
 def verify_tun_dad():
     source = (ROOT / 'xos_engine/android/io.c').read_text(encoding='utf-8')
     assert 'static void disable_ipv6_dad(const char *ifname)' in source
@@ -297,6 +336,24 @@ def verify_hotspot_hopping():
     # MCC; a 5 GHz SoftAP channel inside the same 80 MHz block must conflict.
     assert 'if (hop.awdl_freq == 5745)' not in source
     assert 'sta_freq < 4900 || sta_freq == hop.awdl_freq' in source
+
+
+def verify_start_race_recovery():
+    hopping = (ROOT / 'xos_engine/android/hopping.c').read_text(encoding='utf-8')
+    assert 'static bool wifi_sta_up(void)' in hopping
+    assert 'waiting for Wi-Fi association before AWDL start' in hopping
+    assert 'usleep(WIFI_POLL_US)' in hopping
+    assert 'if (!hop.wifi_ifindex && wifi_sta_up())' in hopping
+    engine = (ROOT / 'xos_engine/android/engine.c').read_text(encoding='utf-8')
+    assert 'START_ATTEMPTS 2' in engine and 'START_RETRY_US 300000' in engine
+    assert 'err != -EBUSY && err != -EINVAL && err != -EAGAIN' in engine
+    assert 'could not initialize core (%d), attempt %d' in engine
+    session = (ROOT / 'xos_bridge/session.cpp').read_text(encoding='utf-8')
+    failure = session[session.index('int native_result = backend_.start(channel);'):
+                      session.index('if (!backend_.wait_ready(2500))')]
+    assert 'backend_.stop()' in failure and 'backend_.stopped()' in failure
+    assert 'finish_stop()' in failure and 'phase_ = Phase::Idle' in failure
+    assert 'native cleanup after failed start is unconfirmed' in failure
 
 
 def verify_vht_rx_ini(controller, profile):
@@ -754,7 +811,8 @@ touch proceeded
 def verify_scripts(files, profile):
     prop = files['module.prop'].decode('utf-8')
     lines = prop.splitlines()
-    assert lines[:2] == ['id=miairdrop', 'name=MiAirDrop']
+    assert lines[:2] == ['id=miairdrop', 'name=MiAirDrop - Kernel5.15']
+    assert 'author=Simprole' in lines
     version = next(line.removeprefix('version=') for line in lines if line.startswith('version='))
     assert f'versionCode={version_code(version)}' in lines
     assert profile['PROFILE_SUMMARY'] in prop
@@ -767,8 +825,10 @@ def verify_scripts(files, profile):
     verify_provider_load(controller, profile)
     verify_install(files, profile)
     verify_tx_amsdu_switch()
+    verify_wonder_rate_adaptation()
     verify_tun_dad()
     verify_hotspot_hopping()
+    verify_start_race_recovery()
     verify_vht_rx_ini(controller, profile)
     verify_service_readiness(controller)
     verify_service_guard(service, controller, files)

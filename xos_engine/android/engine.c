@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <android/log.h>
 
 #include <sys/system_properties.h>
@@ -22,8 +23,14 @@
 #define WLAN_IFNAME "wonder0"
 #define HOST_IFNAME "xos0"
 #define LOG_TAG "XosEngine"
+/* A start issued right as Wi-Fi associates can be rejected transiently by the
+ * provider (EBUSY while connecting, EINVAL for MCC before hopping is known). */
+#define START_ATTEMPTS 2
+#define START_RETRY_US 300000
 
 extern int io_wlan_channel;
+extern int io_tx_mcs;
+extern int io_tx_preamble, io_tx_gi;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct daemon_state state;
@@ -108,13 +115,39 @@ int xos_engine_start(int chan_num) {
 	char value[PROP_VALUE_MAX] = "";
 	hopping_log = __system_property_get("debug.miairdrop.xos_hoplog", value) > 0 && value[0] == '1';
 	hopping_test = __system_property_get("debug.miairdrop.xos_hoptest", value) > 0 ? atoi(value) : 0;
-	log_info("start: channel %d", chan_num);
+	value[0] = '\0';
+	__system_property_get("debug.miairdrop.xos_preamble", value);
+	io_tx_preamble = !strcmp(value, "he") ? 3 : 2;
+	value[0] = '\0';
+	__system_property_get("debug.miairdrop.xos_gi", value);
+	io_tx_gi = !strcmp(value, "0.4") ? 1 : 2;
+	value[0] = '\0';
+	/* Default: VHT MCS 9 rate ceiling / firmware adaptation; a number fixes
+	 * the rate for research (debug.miairdrop.xos_mcs). */
+	io_tx_mcs = -1;
+	if (__system_property_get("debug.miairdrop.xos_mcs", value) > 0 &&
+	    value[0] >= '0' && value[0] <= '9') {
+		io_tx_mcs = atoi(value);
+		if (io_tx_mcs > (io_tx_preamble == 3 ? 11 : 9))
+			io_tx_mcs = -1;
+	}
+	value[0] = '\0';
+	log_info("start: channel %d, tx %s%s%d GI %s, data", chan_num,
+	         io_tx_preamble == 3 ? "HE" : "VHT",
+	         io_tx_mcs < 0 ? " adaptive, max MCS " : " MCS ",
+	         io_tx_mcs < 0 ? 9 : io_tx_mcs,
+	         io_tx_gi == 1 ? "0.4" : "0.8");
 	memset(&state, 0, sizeof(state));
 	io_wlan_channel = chan_num;
-	err = awdl_init(&state, WLAN_IFNAME, HOST_IFNAME, chan, NULL);
-	if (err < 0) {
-		log_error("could not initialize core (%d)", err);
-		goto out;
+	for (int attempt = 1; ; attempt++) {
+		err = awdl_init(&state, WLAN_IFNAME, HOST_IFNAME, chan, NULL);
+		if (err >= 0)
+			break;
+		log_error("could not initialize core (%d), attempt %d", err, attempt);
+		if (attempt >= START_ATTEMPTS ||
+		    (err != -EBUSY && err != -EINVAL && err != -EAGAIN))
+			goto out;
+		usleep(START_RETRY_US);
 	}
 	const char *vht_rx = getenv("XOS_AWDL_VHT_RX");
 	state.awdl_state.vht_rx_4k = chan_num > 14 && vht_rx && !strcmp(vht_rx, "1");

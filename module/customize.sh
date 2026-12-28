@@ -62,8 +62,10 @@ mkdir -p "$STATE"
 set_perm_recursive "$MODPATH/state" 0 0 0700 0600
 set_perm_recursive "$MODPATH/firmware" 0 0 0755 0644 u:object_r:firmware_file:s0
 /system/bin/pm grant "$PACKAGE" android.permission.NETWORK_FACTORY || abort '无法授予小米互传所需权限。'
-# Default dormant: never arm automatically at install.
+# Official packages arm the first boot during install; no manual su is needed.
+# Successful activation consumes arm and records state/last_success, while a
+# controlled failure or crash still rolls back / triggers CRASH_GUARD.
 rm -f "$MODPATH/disable" "$MODPATH/arm" "$STATE/attempted"
-ui_print '安装完成（默认休眠，不修改开机固件路径，开机保留原厂 Wi-Fi）。'
-ui_print '重启一次确认系统正常后，执行以下命令手动启用一次测试（首次成功后后续开机默认自动启用）：'
-ui_print 'su -c "touch /data/adb/modules/miairdrop/arm" && reboot'
+printf '' >"$MODPATH/arm" || abort '无法写入首次启用标记。'
+set_perm "$MODPATH/arm" 0 0 0644
+ui_print '安装完成，重启后将自动启用 MiAirDrop（安全护栏生效，异常会自动停用并恢复原厂 Wi-Fi）。'

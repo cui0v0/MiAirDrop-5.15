@@ -1,5 +1,78 @@
 # MiAirDrop 5.15 — Release Notes
 
+## 2026.12.29.3（versionCode `2026122903`）
+
+在 `2026.12.29.2` 基础上修复「Mac 与小米处于同一局域网、双方均为所有人可见时仍互相发现不到」的问题；`xos_bridge`、`xos_engine` 仅做启动竞态恢复与失败清理，不修改 LSPosed 模块，不修改 provider 契约，三个 `.ko` 不变。
+
+### 根因
+
+- 小米互传的 `PrePareHelper` 在开启「所有人」且 Wi-Fi 关闭时会自动打开 Wi-Fi；LSPosed plus 模块在收到 `WIFI_STATE_ENABLED` 后仅延迟 350 ms 就发送 `AIRDROP_FORCE_START_RECEIVE`，此时 STA 关联尚未完成。
+- 原 `xos_engine/android/hopping.c` 在关联尚未完成时 `wnl_get_iface_freq()` 返回 0（或驱动尚未进入 connecting），于是以 `CHANNEL_HOPPING=off` 启动；若随后 STA 关联到与 AWDL 5745 MHz 冲突的 5 GHz 信道（本机实测 5200 MHz），S24 provider 对同 MAC 异主频按 MCC 处理，直接以 `-EINVAL`（`STA MCC, CH hopping disabled`）拒绝 wonder tap；即使驱动在关联前允许启动，也会以 hopping off 状态运行，后续 `follow_wifi()` 只能记录冲突、不能热开启跳频，AWDL 与 STA 共用射频导致发现失败。
+- 即使时序稍晚，S24 provider 的 `wlan_hdd_wondertap_init()` 在 `hdd_is_connection_in_progress()` 为真时也会返回 `-EBUSY`。原 `xos_engine_start()` 不重试，且 `xos_bridge/session.cpp` 对任一次 native start 失败直接进入永久 `Quarantined`（状态 `FAILED channel=149 errno=5`）；小米互传 `AwdlServiceClient` 对 `ServiceSpecificException` 不重试，随后 `AwdlManager Fail-closed`、`AirDropService receive AWDL pre-start failed, reason=START_FAILED`，在重启前所有后续启动都返回 `EBUSY: previous native session has unresolved resources`，因此 Mac 与小米双向都发现不到。
+
+### 修改内容
+
+- **`xos_engine/android/hopping.c`**：新增 `wifi_sta_up()`（`if_nameindex()` + `SIOCGIFFLAGS` 检查 `wlan*` 的 `IFF_UP`）。`hopping_wanted()` 在 AWDL 为 5 GHz、尚未读到任何 STA 频率但 `wlan*` 已 UP（Wi-Fi 正在启用/关联）时，每 50 ms 轮询、最多等待 1.5 s，直到拿到 STA 频率后再决定 hopping；Wi-Fi 关闭（接口未 UP）或热点接口已有频率时不等待。拿到 5200 MHz 后即正确输出 `channel hopping: AWDL 5745 MHz shares the radio with Wi-Fi 5200 MHz` 并以 `hopping=0 (on)` 启动。
+- **`xos_engine/android/engine.c`**：`awdl_init()` 对 `-EBUSY` / `-EINVAL` / `-EAGAIN` 做 2 次尝试、间隔 300 ms 的有限重试，每次重试重新进入 `io_state_init()` 并在第 2 次重新评估 STA 关联状态与 hopping；仍失败才返回错误，避免 provider 的关联中门禁或 MCC 检查把首次启动直接打失败。
+- **`xos_bridge/session.cpp`**：native start 返回非 0 时先执行 `backend_.stop()`、校验 `backend_.stopped()` 并调用 `finish_stop()`；若清理确认成功则回到 `Idle`（`STOPPED`）并返回原 `EIO`（下次启动可重试），只有清理无法确认时才保留 `Quarantined`。`xos_bridge/test_session.cpp` 同步增加「失败自动清理回 Idle」与「清理未确认仍 Quarantined」用例。
+- **`tools/verify.py`**：新增 `verify_start_race_recovery()` 校验上述等待、重试与 session 自动清理代码；`MODULE_VERSION` 更新为 `2026.12.29.3`。
+
+### 真机验证（2026-12-29，小米 13 Ultra `ishtar`，小米互传 5.5.2 / 50502）
+
+- 安装 `2026.12.29.3` 后重启自动启用到达 `READY`，XOS 初始 `STOPPED`；`python3 -B tools/build.py --test-only` PASS、`python3 -B tools/verify.py out/MiAirDrop-2026.12.29.3.zip` PASS。
+- 复现原竞态（打开小米互传进程，Wi-Fi 关闭 → `mishare_switch_status=2` → `svc wifi enable`）：`MiAirDropCoex: AirDrop receiving on (everyone)` → `AwdlServiceClient: calling XOSService.startDomestXOsComm, chan=149` → `XosEngine` 以 `channel hopping: AWDL 5745 MHz shares the radio with Wi-Fi 5200 MHz`、`aggregation: ampdu=0 amsdu=0 ra=0 hopping=0 (on)` 启动 → `wonder0`/`xos0` UP、Binder 状态 `RUNNING channel=149 evloop=up`、`AirDropServer listener bound to xos0 port=40607`、`NsdAdvertiser` 注册 `_airdrop._tcp`、`mdns bridge: own AirDrop records ptr=1 srv=1 txt=1`，并收到 Mac AWDL 帧 `add peer 52:8f:f4:1b:b9:d4`。
+- 复现最坏时序（`svc wifi enable` 与 `xos_bridge --runtime-test builtin 149 5` 同一条命令立即启动）：日志出现 `channel hopping: waiting for Wi-Fi association before AWDL start` → `channel hopping: Wi-Fi 2462 MHz ready for AWDL start` → `RUNNING channel=149 evloop=up`，5 秒后 `stop` 输出 `STOPPED` 且 `resource_gate_clear:true`，未进入 quarantine。
+- 未修改 provider、`wonder.ko`、`mhifix.ko` 与 LSPosed 模块；`bin/xos_bridge` 为本次唯一随包二进制变化。
+
+### 产物与校验
+
+| 产物 | SHA-256 |
+| --- | --- |
+| `out/MiAirDrop-2026.12.29.3.zip` | `c19f6f51a48909c42b933c4a3f0aa00319dce33ef2cfe2d190b31901965da5fa` |
+| `out/kmods/qca_cld3_kiwi_v2.ko`（S24 provider，内部名 `kiwi_v2`） | `f4ef47709ccc0f9733d0895ea888ee93f1fe7259f437023b2d4e12fe539e0575` |
+| `out/kmods/wonder.ko`（Wonder 消费者） | `0283f4d8dd732b1bc9ce57c09868880e727dd74cb0c5cee064aa0aaef0700940` |
+| `out/kmods/mhifix.ko`（`cnss2` `fw_mem` 释放） | `8ff1f963bbacd87945529527fbf038624684038a5dd569b9995c0f11c7d3e895` |
+| `amss20.bin`（S24 `S928BXXU6EZIF`，6,447,168 字节） | `37d409044902fb5e4eb47aff5c543adb0dfd6a56e4e38ff723feb823bc8b522f` |
+
+## 2026.12.29.2（versionCode `2026122902`）
+
+在 `2026.12.28.2` 基础上，修改 KernelSU 打包信息，并按上游 wxx `878154c` / MiAirDrop 6.6 `wonder-peer-ast.patch` 移植传输速率相关补丁；同时正式包安装阶段自动写入一次性 `arm`，安装日志不再提示手动 `su`。LSPosed 模块与 `xos_bridge` 仍保持上游 0 修改。
+
+### 修改内容
+
+- **KernelSU 打包信息**：`module/module.prop.in` 模块名改为 `MiAirDrop - Kernel5.15`，作者改为 `Simprole`，描述改为“安装后重启自动启用，异常自动停用”；`tools/verify.py` 同步校验。
+- **正式包首次启用自动化**：`module/customize.sh` 移除安装日志中的 `su -c "touch .../arm" && reboot` 提示，改为安装阶段自动写入一次性 `arm`（清除旧 `disable`/`state/attempted`，保留 `CRASH_GUARD` 与失败回退）；重启后自动启用，失败或崩溃仍自动停用并回退原厂。`tools/verify.py` 校验安装日志不含 `su -c`/“手动启用”，且成功安装后 `arm` 存在且为空。
+- **远端 peer AST 发送（provider，默认开启）**：
+  - `qca-wifi-host-cmn/dp/wifi3.0/be/dp_be_tx.c`：新增 `dp_tx_wonder_peer_ast()` 与模块参数 `wonder_ast_override`（bool，默认 `Y`）、只读计数 `wonder_ast_overrides`（0444，前 3 次打印 `Wonder TX via peer AST ...`）。Wonder passthrough vdev 上的原始单播数据帧按 addr1 查找已注册远端 peer，经 `peer_map_lock` 校验后在 TX 描述符中使用该 peer 的 `ast_idx/ast_hash`（替代 vdev self AST）。
+  - `qca-wifi-host-cmn/dp/wifi3.0/dp_peer.c`：`dp_peer_find_add_id()` 增加 `ast_hash` 参数；link peer 在 `dp_peer_find_id_to_obj_add()` 发布 `peer_id` 之前写入 `ast_hash/ast_idx`，避免 TX 查到已映射但 AST 尚未写入的 peer。
+- **速率自适应开关（provider + wonder + engine）**：
+  - provider `wlan_hdd_wondertap.c` 新增 `wonder_rate_adaptation`（bool，默认 `N`），速率分支改为 `if (!params->rate_adaptation_enable || !READ_ONCE(wonder_rate_adaptation))`：默认 `N` 时即使 wonder 请求 RA 也走固定 VHT80 NSS2 MCS9（`wonder_rate_adaptation=0: fixed TX rate nss:2 mcs:9`）；置 `Y` 时走原生 rate mask 分支（`wonder_rate_adaptation=1: firmware rate adaptation nss:2 max mcs:9`），由固件在 VHT MCS9 范围内自适应。
+  - `wonder.ko`：`wondertap_internal.h` 的 `WONDERTAP_RA_MAX_MCS` 按 wxx `878154c` 由 7 改为 9。
+  - `xos_engine`：`wonder_nl.c/h` 新增 `wnl_set_tx_rate_mask()`（`SET_TX_RATE_TEST`）；`io.c` 在 5 GHz 默认（`io_tx_mcs < 0`）于接口 UP 前发送 VHT80 NSS2 MCS9 速率掩码，并在 `set_if_flags(IFF_UP)` 后补发一次；`engine.c` 解析 `debug.miairdrop.xos_mcs`（默认自适应）、`debug.miairdrop.xos_preamble`（`vht`/`he`）、`debug.miairdrop.xos_gi`（`0.4`/`0.8`），启动日志形如 `start: channel 149, tx VHT adaptive, max MCS 9 GI 0.8, data`。2.4 GHz 探测仍保持 HT20 NSS1 MCS0 固定配置。
+- **自检**：`tools/verify.py` 新增 `verify_wonder_rate_adaptation()`，并校验 module.prop 名称/作者、provider 新参数与 AST 代码、wonder `WONDERTAP_RA_MAX_MCS 9`。
+
+### 真机验证（2026-12-29，小米 13 Ultra `ishtar`，小米互传 5.5.2 / 50502）
+
+- 安装 `2026.12.29.2` 时日志显示 `安装完成，重启后将自动启用 MiAirDrop（安全护栏生效，异常会自动停用并恢复原厂 Wi-Fi）。`，不再包含手动 `su` 提示；`modules_update/miairdrop/arm` 自动生成。重启后 `arm` 被清除、`state/last_success` 更新，约 49 s 到达 `READY READY_OK`；`module.prop` 显示 `name=MiAirDrop - Kernel5.15`、`author=Simprole`、`version=2026.12.29.2`。
+- 模块参数：`wonder_ast_override=Y`、`wonder_ast_overrides=0`（初始，0444）、`wonder_rate_adaptation=N`、`wonder_dual_sta=Y`。
+- 默认 `N`：dmesg `wlan_hdd_wondertap_init: Fixed Tx rate preamble:2 bw:2 gi:0 nss:2 mcs:9`、`Rate mask ... max_mcs:9 rate_adaptation:1`、`__wlan_hdd_start_wondertap_intf: wonder_rate_adaptation=0: fixed TX rate nss:2 mcs:9`；engine 日志 `start: channel 149, tx VHT adaptive, max MCS 9 GI 0.8, data`。
+- 切 `Y` 后重启会话：`__wlan_hdd_start_wondertap_intf: wonder_rate_adaptation=1: firmware rate adaptation nss:2 max mcs:9`、`wlan_hdd_wondertap_set_tx_rate_mask: set tx rate mask max params - preamble:2 bw:2 nss:2 mcs:9`，`wonder0` / `wondertap0` / `xos0` 均在线。
+- AST 实测：向 Mac `awdl0` 已注册对端 `ce:e7:c1:e1:c9:26` 发起 `xos0` 流量后，`wonder_ast_overrides=2`，dmesg 出现 `Wonder TX via peer AST vdev 3 index 33 hash 1 self 24`（两次）。
+- 最终恢复默认：重新 `N` 并正常重启，自动启用到达 `READY`；Wi-Fi 已连接 `TP-LINK_EA57`（ch11 / 2462 MHz），热点关闭，`mishare_switch_status=1`、`mishare_enabled=1`，LSPosed `com.miairdrop.plus.coex` enabled / `io.github.wxxsfxyzm.miairdrop.coex` disabled，`wonder_ast_overrides=0`、`wonder_rate_adaptation=N`，`no disable` / `no arm`。
+- 仍需用户在真实 Mac/iPhone 互传大文件时确认实际吞吐改善（AST 计数与发送路径已由上述设备日志验证）。
+
+### 产物与校验
+
+| 产物 | SHA-256 |
+| --- | --- |
+| `out/MiAirDrop-2026.12.29.2.zip` | `c928bfc06d8b64453a08918b946b387a65058bf5498b567f1296ef2cc2039dfa` |
+| `out/kmods/qca_cld3_kiwi_v2.ko`（S24 provider，内部名 `kiwi_v2`） | `f4ef47709ccc0f9733d0895ea888ee93f1fe7259f437023b2d4e12fe539e0575` |
+| `out/kmods/wonder.ko`（Wonder 消费者） | `0283f4d8dd732b1bc9ce57c09868880e727dd74cb0c5cee064aa0aaef0700940` |
+| `out/kmods/mhifix.ko`（`cnss2` `fw_mem` 释放） | `8ff1f963bbacd87945529527fbf038624684038a5dd569b9995c0f11c7d3e895` |
+| `amss20.bin`（S24 `S928BXXU6EZIF`，6,447,168 字节） | `37d409044902fb5e4eb47aff5c543adb0dfd6a56e4e38ff723feb823bc8b522f` |
+
+- provider 537 项导入符号、wonder 101 项导入符号均 0 缺失、0 CRC 不匹配；`python3 -B tools/build.py --test-only` → PASS；`python3 -B tools/verify.py out/MiAirDrop-2026.12.29.2.zip` → PASS。
+
 ## 2026.12.28.2（versionCode `2026122802`）
 
 在 `2026.12.25.1` 基础上修复「未连接 Wi-Fi 开启系统热点后 AirDrop 无法收发」的问题，针对小米 13 Ultra（`ishtar`，5.15.197）。LSPosed 模块与 `xos_bridge` 仍保持上游 0 修改。

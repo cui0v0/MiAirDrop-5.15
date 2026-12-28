@@ -40,9 +40,10 @@ LOGDIR=$MODDIR/logs
 # amss20.bin 所在的目录 FW_OVERRIDE_FW_DIR、其它 XOS_ENGINE 或包名变化）。
 [ ! -f "$MODDIR/custom.conf" ] || . "$MODDIR/custom.conf"
 
-# 本次开机是否允许启用：存在手动一次授权文件 arm，或曾经成功过且默认启用已开启。
-# 首次安装仍默认休眠；首次成功跑通到 READY 后会写入 state/last_success，之后
-# 每次开机自动启用（若要回到纯原厂，在 KernelSU 中停用模块或 touch disable）。
+# 本次开机是否允许启用：存在一次授权文件 arm，或曾经成功过且默认启用已开启。
+# 安装脚本会自动写入一次 arm（正式包无需手动 su）；首次成功跑通到 READY 后
+# 会清除 arm 并写入 state/last_success，之后每次开机自动启用
+# （若要回到纯原厂，在 KernelSU 中停用模块或 touch disable）。
 is_armed() {
     [ -e "$MODDIR/arm" ] && return 0
     [ "${AUTO_ENABLE_AFTER_SUCCESS:-1}" = 1 ] && [ -s "$STATE/last_success" ]

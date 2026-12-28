@@ -118,6 +118,246 @@ if "ishtar: unpopulated SAP+PASSTHRU PCL" not in load(pcl):
         "\t */\n"
         "\tstatus = policy_mgr_get_channel_list(psoc, pcl, mode, pcl_channels,\n")
 
+# 10. wxx 878154c / 6.6 wonder-peer-ast.patch: raw unicast data frames on the
+#     Wonder passthrough vdev go out through the remote peer's AST entry so
+#     firmware handles ACKs, aggregation and rate adaptation per peer.
+be_tx = "cmn/dp/wifi3.0/be/dp_be_tx.c"
+if "dp_tx_wonder_peer_ast" not in load(be_tx):
+    sub(be_tx,
+        '#include "cdp_txrx_cmn_struct.h"\n',
+        "#include <linux/atomic.h>\n"
+        "#include <linux/etherdevice.h>\n"
+        "#include <linux/ieee80211.h>\n"
+        "#include <linux/moduleparam.h>\n"
+        "\n"
+        '#include "cdp_txrx_cmn_struct.h"\n')
+    ast_helper = """/*
+ * ishtar: route raw unicast data frames on the Wonder passthrough vdev
+ * through the registered remote peer's AST entry instead of the vdev self
+ * entry (adapted from wxx 878154c / MiAirDrop 6.6 wonder-peer-ast.patch).
+ */
+static bool wonder_ast_override = true;
+module_param(wonder_ast_override, bool, 0644);
+MODULE_PARM_DESC(wonder_ast_override,
+                 "Send Wonder raw unicast data via the remote peer AST entry");
+
+static atomic_long_t wonder_ast_overrides = ATOMIC_LONG_INIT(0);
+
+static int dp_wonder_ast_count_get(char *buffer,
+                                   const struct kernel_param *param)
+{
+        return scnprintf(buffer, PAGE_SIZE, "%ld\\n",
+                         atomic_long_read(param->arg));
+}
+
+static const struct kernel_param_ops dp_wonder_ast_count_ops = {
+        .get = dp_wonder_ast_count_get,
+};
+
+module_param_cb(wonder_ast_overrides, &dp_wonder_ast_count_ops,
+                &wonder_ast_overrides, 0444);
+MODULE_PARM_DESC(wonder_ast_overrides,
+                 "Wonder data frames submitted with a remote peer AST");
+
+static bool dp_tx_wonder_peer_ast(struct dp_soc *soc, struct dp_vdev *vdev,
+                                  qdf_nbuf_t nbuf, uint16_t *ast_idx,
+                                  uint16_t *ast_hash)
+{
+        const struct ieee80211_hdr *header;
+        struct dp_peer *peer;
+        bool mapped = false;
+
+        if (!nbuf ||
+            qdf_nbuf_headlen(nbuf) < offsetof(struct ieee80211_hdr, addr4))
+                return false;
+        header = (const struct ieee80211_hdr *)qdf_nbuf_data(nbuf);
+        if (!ieee80211_is_data(header->frame_control) ||
+            is_multicast_ether_addr(header->addr1) ||
+            ether_addr_equal(header->addr1, vdev->mac_addr.raw))
+                return false;
+
+        peer = dp_peer_find_hash_find(soc, (uint8_t *)header->addr1, 0,
+                                     vdev->vdev_id, DP_MOD_ID_TX);
+        if (!peer)
+                return false;
+
+        /* Only use a link peer whose AST was initialized before its ID. */
+        qdf_spin_lock_bh(&soc->peer_map_lock);
+        if (peer->vdev == vdev && peer->peer_id != HTT_INVALID_PEER &&
+            peer->ast_idx != CDP_INVALID_PEER_AST_IDX &&
+            soc->peer_id_to_obj_map[peer->peer_id] == peer) {
+                *ast_idx = peer->ast_idx;
+                *ast_hash = peer->ast_hash;
+                mapped = true;
+        }
+        qdf_spin_unlock_bh(&soc->peer_map_lock);
+        dp_peer_unref_delete(peer, DP_MOD_ID_TX);
+        return mapped;
+}
+"""
+    sub(be_tx,
+        "QDF_STATUS\ndp_tx_hw_enqueue_be(struct dp_soc *soc, struct dp_vdev *vdev,\n",
+        ast_helper +
+        "\nQDF_STATUS\ndp_tx_hw_enqueue_be(struct dp_soc *soc, struct dp_vdev *vdev,\n")
+    sub(be_tx,
+        "\tuint16_t ast_hash = vdev->bss_ast_hash;\n"
+        "\tuint32_t hp;\n",
+        "\tuint16_t ast_hash = vdev->bss_ast_hash;\n"
+        "\tbool use_wonder_peer_ast = false;\n"
+        "\tuint32_t hp;\n")
+    sub(be_tx,
+        "\t\tdp_get_peer_from_tx_exc_meta(soc, (void *)cached_desc,\n"
+        "\t\t\t\t\t     tx_exc_metadata,\n"
+        "\t\t\t\t\t     &ast_idx, &ast_hash);\n"
+        "\t}\n"
+        "\n"
+        "\thal_tx_desc_cached = (void *)cached_desc;\n",
+        "\t\tdp_get_peer_from_tx_exc_meta(soc, (void *)cached_desc,\n"
+        "\t\t\t\t\t     tx_exc_metadata,\n"
+        "\t\t\t\t\t     &ast_idx, &ast_hash);\n"
+        "\t}\n"
+        "\n"
+        "\tif (READ_ONCE(wonder_ast_override) && !tx_exc_metadata &&\n"
+        "\t    vdev->opmode == wlan_op_mode_passthru &&\n"
+        "\t    vdev->tx_encap_type == htt_cmn_pkt_type_raw)\n"
+        "\t\tuse_wonder_peer_ast = dp_tx_wonder_peer_ast(soc, vdev,\n"
+        "\t\t\t\t\t\t\t   tx_desc->nbuf,\n"
+        "\t\t\t\t\t\t\t   &ast_idx, &ast_hash);\n"
+        "\thal_tx_desc_cached = (void *)cached_desc;\n")
+    sub(be_tx,
+        "\thal_tx_desc = hal_srng_src_get_next(soc->hal_soc, hal_ring_hdl);\n"
+        "\tif (qdf_unlikely(!hal_tx_desc)) {\n"
+        "\t\tdp_verbose_debug(\"TCL ring full ring_id:%d\", ring_id);\n"
+        "\t\tDP_STATS_INC(soc, tx.tcl_ring_full[ring_id], 1);\n"
+        "\t\tDP_STATS_INC(vdev,\n"
+        "\t\t\t     tx_i[msdu_info->xmit_type].dropped.enqueue_fail,\n"
+        "\t\t\t     1);\n"
+        "\t\tdp_sawf_tx_enqueue_fail_peer_stats(soc, tx_desc);\n"
+        "\t\tgoto ring_access_fail;\n"
+        "\t}\n"
+        "\n"
+        "\ttx_desc->flags |= DP_TX_DESC_FLAG_QUEUED_TX;\n",
+        "\thal_tx_desc = hal_srng_src_get_next(soc->hal_soc, hal_ring_hdl);\n"
+        "\tif (qdf_unlikely(!hal_tx_desc)) {\n"
+        "\t\tdp_verbose_debug(\"TCL ring full ring_id:%d\", ring_id);\n"
+        "\t\tDP_STATS_INC(soc, tx.tcl_ring_full[ring_id], 1);\n"
+        "\t\tDP_STATS_INC(vdev,\n"
+        "\t\t\t     tx_i[msdu_info->xmit_type].dropped.enqueue_fail,\n"
+        "\t\t\t     1);\n"
+        "\t\tdp_sawf_tx_enqueue_fail_peer_stats(soc, tx_desc);\n"
+        "\t\tgoto ring_access_fail;\n"
+        "\t}\n"
+        "\n"
+        "\tif (use_wonder_peer_ast &&\n"
+        "\t    atomic_long_inc_return(&wonder_ast_overrides) <= 3)\n"
+        "\t\tpr_info(\"Wonder TX via peer AST vdev %u index %u hash %u self %u\\n\",\n"
+        "\t\t\tvdev->vdev_id, ast_idx, ast_hash, vdev->bss_ast_idx);\n"
+        "\n"
+        "\ttx_desc->flags |= DP_TX_DESC_FLAG_QUEUED_TX;\n")
+
+# 11. wxx 878154c / 6.6 wonder-peer-ast.patch: set the link peer's AST
+#     (ast_idx/ast_hash) before dp_peer_find_id_to_obj_add publishes its
+#     peer_id, so a TX lookup can never observe a mapped peer with a stale AST.
+peer = "cmn/dp/wifi3.0/dp_peer.c"
+if "ast_hash: HW AST hash for link peers" not in load(peer):
+    sub(peer,
+        " * @hw_peer_id: HW ast index\n"
+        " * @vdev_id: vdev_id\n"
+        " * @peer_type: peer type (link or MLD)\n",
+        " * @hw_peer_id: HW ast index\n"
+        " * @ast_hash: HW AST hash for link peers\n"
+        " * @vdev_id: vdev_id\n"
+        " * @peer_type: peer type (link or MLD)\n")
+    sub(peer,
+        "static inline struct dp_peer *dp_peer_find_add_id(struct dp_soc *soc,\n"
+        "\tuint8_t *peer_mac_addr, uint16_t peer_id, uint16_t hw_peer_id,\n"
+        "\tuint8_t vdev_id, enum cdp_peer_type peer_type)\n",
+        "static inline struct dp_peer *dp_peer_find_add_id(struct dp_soc *soc,\n"
+        "\tuint8_t *peer_mac_addr, uint16_t peer_id, uint16_t hw_peer_id,\n"
+        "\tuint16_t ast_hash, uint8_t vdev_id, enum cdp_peer_type peer_type)\n")
+    sub(peer,
+        "\t\t} else {\n"
+        "\t\t\tdp_peer_unref_delete(peer, DP_MOD_ID_CONFIG);\n"
+        "\t\t\tQDF_ASSERT(0);\n"
+        "\t\t\treturn NULL;\n"
+        "\t\t}\n"
+        "\t\tdp_peer_find_id_to_obj_add(soc, peer, peer_id);\n",
+        "\t\t} else {\n"
+        "\t\t\tdp_peer_unref_delete(peer, DP_MOD_ID_CONFIG);\n"
+        "\t\t\tQDF_ASSERT(0);\n"
+        "\t\t\treturn NULL;\n"
+        "\t\t}\n"
+        "\t\t/* Initialize the link AST before making peer_id visible to TX. */\n"
+        "\t\tif (peer_type == CDP_LINK_PEER_TYPE) {\n"
+        "\t\t\tpeer->ast_hash = ast_hash;\n"
+        "\t\t\tpeer->ast_idx = hw_peer_id;\n"
+        "\t\t}\n"
+        "\t\tdp_peer_find_id_to_obj_add(soc, peer, peer_id);\n")
+    sub(peer,
+        "\tpeer = dp_peer_find_add_id(soc, peer_mac_addr, ml_peer_id,\n"
+        "\t\t\t\t   hw_peer_id, vdev_id, CDP_MLD_PEER_TYPE);\n",
+        "\tpeer = dp_peer_find_add_id(soc, peer_mac_addr, ml_peer_id,\n"
+        "\t\t\t\t   hw_peer_id, 0, vdev_id, CDP_MLD_PEER_TYPE);\n")
+    sub(peer,
+        "\t\tpeer = dp_peer_find_add_id(soc, peer_mac_addr, peer_id,\n"
+        "\t\t\t\t\t   hw_peer_id, vdev_id,\n"
+        "\t\t\t\t\t   CDP_LINK_PEER_TYPE);\n",
+        "\t\tpeer = dp_peer_find_add_id(soc, peer_mac_addr, peer_id,\n"
+        "\t\t\t\t\t   hw_peer_id, ast_hash, vdev_id,\n"
+        "\t\t\t\t\t   CDP_LINK_PEER_TYPE);\n")
+    sub(peer,
+        "\t\tif (peer) {\n"
+        "\t\t\t/* Updating ast_hash and ast_idx in peer level */\n"
+        "\t\t\tpeer->ast_hash = ast_hash;\n"
+        "\t\t\tpeer->ast_idx = hw_peer_id;\n"
+        "\t\t\tvdev = peer->vdev;\n",
+        "\t\tif (peer) {\n"
+        "\t\t\tvdev = peer->vdev;\n")
+
+# 12. wxx 878154c: expose wonder_rate_adaptation (default N = fixed VHT MCS 9
+#     from the engine's rate mask; Y = firmware rate adaptation up to MCS 9).
+if "wonder_rate_adaptation" not in load(wt):
+    sub(wt,
+        "static bool wonder_dual_sta;\n"
+        "module_param(wonder_dual_sta, bool, 0644);\n",
+        "static bool wonder_dual_sta;\n"
+        "module_param(wonder_dual_sta, bool, 0644);\n"
+        "\n"
+        "/* ishtar: firmware rate adaptation is opt-in; default N keeps the\n"
+        " * fixed VHT MCS from the engine rate mask, as wxx 878154c. */\n"
+        "static bool wonder_rate_adaptation;\n"
+        "module_param(wonder_rate_adaptation, bool, 0644);\n"
+        "MODULE_PARM_DESC(wonder_rate_adaptation,\n"
+        "\t\t \"Use firmware rate adaptation for Wonder sessions (default N: fixed rate)\");\n")
+    sub(wt,
+        "\tif (!params->rate_adaptation_enable) {\n"
+        "\t\tret = __wlan_hdd_wondertap_set_fixed_tx_rate(adapter,\n"
+        "\t\t\t\t\t\t\t     &params->tx_rate);\n"
+        "\t\tif (ret)\n"
+        "\t\t\tgoto delete_pe_session;\n",
+        "\tif (!params->rate_adaptation_enable ||\n"
+        "\t    !READ_ONCE(wonder_rate_adaptation)) {\n"
+        "\t\tif (params->rate_adaptation_enable)\n"
+        "\t\t\thdd_info(\"wonder_rate_adaptation=0: fixed TX rate nss:%d mcs:%d\",\n"
+        "\t\t\t\t params->tx_rate.nss, params->tx_rate.mcs);\n"
+        "\t\tret = __wlan_hdd_wondertap_set_fixed_tx_rate(adapter,\n"
+        "\t\t\t\t\t\t\t     &params->tx_rate);\n"
+        "\t\tif (ret)\n"
+        "\t\t\tgoto delete_pe_session;\n")
+    sub(wt,
+        "\t} else {\n"
+        "\t\tg_wt_ctx->is_peer_create_enabled = true;\n"
+        "\t\t__wlan_hdd_wondertap_set_tx_rate_mask(adapter,\n"
+        "\t\t\t\t\t\t      &params->tx_rate_mask);\n"
+        "\t}\n",
+        "\t} else {\n"
+        "\t\thdd_info(\"wonder_rate_adaptation=1: firmware rate adaptation nss:%d max mcs:%d\",\n"
+        "\t\t\t params->tx_rate_mask.max_nss, params->tx_rate_mask.max_mcs);\n"
+        "\t\tg_wt_ctx->is_peer_create_enabled = true;\n"
+        "\t\t__wlan_hdd_wondertap_set_tx_rate_mask(adapter,\n"
+        "\t\t\t\t\t\t      &params->tx_rate_mask);\n"
+        "\t}\n")
+
 for rel, new_text in edited.items():
     p = q / rel
     if p.read_text(encoding="utf-8") != new_text:

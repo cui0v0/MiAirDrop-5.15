@@ -36,9 +36,21 @@ Result Session::start(uint64_t owner, int channel)
     phase_ = Phase::Starting;
     int native_result = backend_.start(channel);
     if (native_result) {
-        phase_ = Phase::Quarantined;
-        last_error_ = EIO;
-        return {EIO, "domestic_xos_start returned " + std::to_string(native_result)};
+        std::string failure = "domestic_xos_start returned " + std::to_string(native_result);
+        int stop_result = backend_.stop();
+        Result restored = (stop_result || !backend_.stopped())
+            ? Result{EIO, "native cleanup after failed start is unconfirmed"}
+            : backend_.finish_stop();
+        if (!restored) {
+            phase_ = Phase::Quarantined;
+            last_error_ = EIO;
+            return {EIO, failure + "; " + restored.message};
+        }
+        phase_ = Phase::Idle;
+        owner_ = 0;
+        channel_ = 0;
+        last_error_ = 0;
+        return {EIO, failure};
     }
     if (!backend_.wait_ready(2500)) {
         Result cleanup = stop_locked();

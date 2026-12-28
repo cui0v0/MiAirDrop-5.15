@@ -27,8 +27,11 @@
 
 #include <net/if.h>
 #include <stdlib.h>
-#include <sys/system_properties.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/system_properties.h>
+#include <unistd.h>
 
 #include "channel.h"
 #include "ieee80211.h"
@@ -50,6 +53,10 @@
  * gets every slot: a peer not synchronised with us (another cluster) may
  * listen in none of our slots. */
 #define DISCOVER_US 6000000
+/* When Wi-Fi was just enabled, wait briefly for its association to settle so
+ * the driver sees the STA channel and channel hopping is configured at start. */
+#define WIFI_WAIT_US 1500000
+#define WIFI_POLL_US 50000
 
 static struct {
 	bool enabled;
@@ -81,6 +88,30 @@ static bool conflicts(uint32_t sta_freq) {
 	 * same MAC (including another channel in the same 80 MHz block) as MCC
 	 * and rejects the Wonder tap unless channel hopping is enabled. */
 	return true;
+}
+
+static bool wifi_sta_up(void) {
+	struct if_nameindex *ifs = if_nameindex();
+	bool up = false;
+	int s = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (!ifs || s < 0) {
+		if (ifs)
+			if_freenameindex(ifs);
+		return false;
+	}
+	for (struct if_nameindex *p = ifs; p->if_index; p++) {
+		if (strncmp(p->if_name, "wlan", 4) != 0)
+			continue;
+		struct ifreq ifr = {0};
+		strncpy(ifr.ifr_name, p->if_name, IFNAMSIZ - 1);
+		if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0 && (ifr.ifr_flags & IFF_UP)) {
+			up = true;
+			break;
+		}
+	}
+	close(s);
+	if_freenameindex(ifs);
+	return up;
 }
 
 /*
@@ -129,6 +160,18 @@ bool hopping_wanted(int wlan_ifindex, uint32_t awdl_freq) {
 	if (awdl_freq < 5000)
 		return false;
 	hop.wifi_ifindex = find_wifi_iface(&hop.sta_freq);
+	if (!hop.wifi_ifindex && wifi_sta_up()) {
+		log_info("channel hopping: waiting for Wi-Fi association before AWDL start");
+		uint64_t deadline = clock_time_us() + WIFI_WAIT_US;
+		while (clock_time_us() < deadline) {
+			usleep(WIFI_POLL_US);
+			hop.wifi_ifindex = find_wifi_iface(&hop.sta_freq);
+			if (hop.wifi_ifindex || !wifi_sta_up())
+				break;
+		}
+		if (hop.wifi_ifindex)
+			log_info("channel hopping: Wi-Fi %u MHz ready for AWDL start", hop.sta_freq);
+	}
 	if (!hop.wifi_ifindex)
 		return false;
 	hop.conflict = conflicts(hop.sta_freq) && hopping_test != 2;

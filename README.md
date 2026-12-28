@@ -3,7 +3,7 @@
 本目录是 [MiAirDrop 6.6](https://github.com/ColdLemonTea/MiAirDrop-6.6)（基线 `wxxsfxyzm/MiAirDrop`）在 **5.15 内核**上的 KernelSU 适配，目标设备为**小米 13 Ultra（`ishtar`，2304FPN6DC）**。LSPosed 模块源码与上游保持 0 修改，直接沿用。
 
 > **最高设计原则**：**保留未来小米「互联 / 小米互传」App 更新时的兼容性，不需要过多的二次适配。**
-> 凡是小米 App 直接交互的契约（Wonder 内核 ABI、XOS Binder 服务、XOS Binder 命令/事件、`xos_bridge`、LSPosed）一律保持上游原样；硬件/内核差异全部收敛到内核 provider 薄适配层、`profile.sh` 与 `config.sh` 集中配置块。`xos_engine` 仅有 2 处 5.15 平台适配：创建 `xos0` 时关闭 IPv6 DAD、以及热点/异频 Wi-Fi 下的 AWDL 信道跳频检测（见 §4.4），不改任何小米 App 交互契约。
+> 凡是小米 App 直接交互的契约（Wonder 内核 ABI、XOS Binder 服务、XOS Binder 命令/事件、`xos_bridge`、LSPosed）一律保持上游原样；硬件/内核差异与上游 wxx 速率补丁移植全部收敛到内核 provider 薄适配层、`profile.sh`、`config.sh` 与 `xos_engine` 速率配置。`xos_bridge` 仅在 `session.cpp` 增加 native start 失败后的自动清理恢复（Binder 协议/方法/状态字符串语义不变）；LSPosed 仍为 0 修改。`xos_engine` 的本地适配：创建 `xos0` 时关闭 IPv6 DAD、热点/异频 Wi-Fi 下的 AWDL 信道跳频检测、Wi-Fi 自动启用竞态下的 STA 关联等待与有限重试、以及按上游 wxx 878154c 移植的 5 GHz 默认 VHT80 NSS2 MCS9 速率掩码（`wnl_set_tx_rate_mask`、`debug.miairdrop.xos_mcs/xos_preamble/xos_gi`），不改任何小米 App 交互契约。
 
 ## 1. 最终架构
 
@@ -13,13 +13,13 @@
 小米互传 App（com.miui.mishare.connectivity，未来任意 >=5.4.4 版本）
         | AIDL Binder: com.domestic.xoscomm.IDomesticXOsComm/default
         v
-xos_bridge（上游 0 修改）──► xos_engine 内置 AWDL 引擎（上游 + 5.15 TAP DAD / 信道跳频适配，builtin）
+xos_bridge（上游 + 失败启动自动清理恢复）──► xos_engine 内置 AWDL 引擎（上游 + 5.15 TAP DAD / 信道跳频 / 关联等待与重试 / wxx 速率掩码适配，builtin）
         | netlink（nl80211 vendor cmds）
         v
-wonder.ko（上游 Wonder 消费者：wondertap.c / nl80211_ven_cmd.c / xiaomi_contract.h 等 100% 原样）
+wonder.ko（上游 Wonder 消费者：仅在 wondertap_internal.h 按上游 wxx 878154c 将 WONDERTAP_RA_MAX_MCS 7→9，其余契约文件 100% 原样）
         | qca_s23_wonder_priv -> { ver=10 (1.6.5), ops=&wlan_drv_wondertap_ops }（11 个回调 ABI 已逐项核对一致）
         v
-qca_cld3_kiwi_v2.ko（三星 S24 SM-S928B 官方 qcacld-3.0 源码原样编译，MODNAME=kiwi_v2）
+qca_cld3_kiwi_v2.ko（三星 S24 SM-S928B 官方 qcacld-3.0 源码 + ishtar 平台/速率适配，MODNAME=kiwi_v2）
         | cnss2（原厂 cnss2.ko 不动，仅通过外部 compat 头 ishtar_cnss_compat.h 衔接 5.15 符号差异）
         v
 S24 官方固件 amss20.bin（S928BXXU6EZIF，SHA-256 37d409044902fb5e…）+ 原厂 kiwi 分区其余固件文件
@@ -46,16 +46,24 @@ S24 官方固件 amss20.bin（S928BXXU6EZIF，SHA-256 37d409044902fb5e…）+ �
 - 验证：2.4GHz 热点、5GHz 热点（5745 / 5765 MHz）、普通 5GHz STA（5200 MHz）均 `wonder0` / `xos0` 在线、`AirDropServer` 在 `xos0` 绑定、`_airdrop._tcp` mDNS 注册成功并看到 AWDL 对端帧。
 - 已知限制：若 **Wi-Fi 开关本身关闭** 再开热点，小米互传 App 自身在 `WifiConflictManager` / `AwdlManager` 中判定 `WiFi radio off` 并停止/推迟 XOS（第三方 LSPosed 模块同样会 defer）；保持 Wi-Fi 开关开启（无需连接任何网络）即可正常使用。该限制位于 App 层，按“LSPosed / 小米契约 0 修改”原则不在内核/引擎侧强行绕过。
 
+### 传输速率适配（上游 wxx AST / 速率掩码补丁移植）
+
+按上游 [wxx MiAirDrop](https://github.com/wxxsfxyzm/MiAirDrop) `878154c`（及 MiAirDrop 6.6 `wonder-peer-ast.patch`）思路移植：
+
+- **远端 peer AST 发送（`wonder_ast_override`，bool，默认 `Y`）**：`apply-ishtar.sh` 在 `qca-wifi-host-cmn/dp/wifi3.0/be/dp_be_tx.c` 增加 `dp_tx_wonder_peer_ast()`；对 Wonder passthrough vdev（`wlan_op_mode_passthru` + `htt_cmn_pkt_type_raw`）上的原始单播数据帧，按 addr1 查找已注册的远端 peer，在 `peer_map_lock` 下校验 `peer_id_to_obj_map` 后用该 peer 的 `ast_idx/ast_hash` 下发（代替 vdev self AST），让固件按该 peer 的速率/BLOCK-ACK 会话处理。对应只读计数参数 `wonder_ast_overrides`（0444，前 3 次打印 `Wonder TX via peer AST ...`）。同时在 `dp_peer.c` 调整 `dp_peer_find_add_id()` 参数与顺序：link peer 在 `dp_peer_find_id_to_obj_add()` 发布 `peer_id` 之前写入 `ast_hash/ast_idx`，避免 TX 查到刚映射但 AST 尚未写入的 peer。`echo N > /sys/module/kiwi_v2/parameters/wonder_ast_override` 可关闭（重启会话生效）。
+- **速率自适应开关（`wonder_rate_adaptation`，bool，默认 `N`）**：与 wxx README 一致，默认关闭，发送固定 **VHT80 NSS2 MCS9**；置 `Y` 后由固件在 VHT MCS9 范围内自适应。`xos_engine/android/wonder_nl.c` 新增 `wnl_set_tx_rate_mask()`（`SET_TX_RATE_TEST`）；5 GHz 默认（`io_tx_mcs < 0`）在接口 UP 前发送 VHT80 NSS2 MCS9 速率掩码，`set_if_flags(IFF_UP)` 后再补发一次以覆盖驱动自身 ceiling。provider 在 `wlan_hdd_wondertap.c` 将速率分支改为 `if (!params->rate_adaptation_enable || !READ_ONCE(wonder_rate_adaptation))`：开关为 `N` 时即使 wonder 请求 RA 也走 `__wlan_hdd_wondertap_set_fixed_tx_rate()` 固定 VHT MCS9；为 `Y` 时走原生 `__wlan_hdd_wondertap_set_tx_rate_mask()`（`is_peer_create_enabled=true`，固件按 mask 自适应）。Wonder `wondertap_internal.h` 的 `WONDERTAP_RA_MAX_MCS` 由 7 改为 9；2.4 GHz 探测仍保持原有 HT20 NSS1 MCS0 固定配置。
+- **调试属性（研究用，默认不设）**：`debug.miairdrop.xos_mcs` 指定固定 MCS（覆盖默认自适应/掩码路径）、`debug.miairdrop.xos_preamble`（`vht`/`he`）、`debug.miairdrop.xos_gi`（`0.4`/`0.8`）；`XosEngine` 启动日志形如 `start: channel 149, tx VHT adaptive, max MCS 9 GI 0.8, data`。
+- **验证**：`tools/verify.py` 新增 `verify_wonder_rate_adaptation()` 与 provider 参数/AST 断言；provider `.modinfo` 含 `wonder_ast_override`、`wonder_ast_overrides`、`wonder_rate_adaptation`。
+
 ### 双 WLAN 加速兼容（单 STA / STA+STA）
 
 - 小米「双 WLAN 加速」开启时，同一射频（`phy1`）上会同时存在两个非 MLO STA（如 `wlan0` 5 GHz + `wlan1` 2.4 GHz）。S24 官方 `wlan_hdd_wondertap.c` 的 `sta_cnt == 2 && policy_mgr_is_non_ml_sta_present()` 门禁会拒绝创建 Wonder tap（`STA+STA present, wonder tap is not allowed`），导致 `wondertap0` / `wonder0` 无法创建、XOS Binder 启动失败，双方互相发现不到。
 - 适配方式：`apply-ishtar.sh` 在 provider 中注入可选模块参数 `wonder_dual_sta`（bool，默认 `0`），仅在**恰好两个非 MLO STA** 时放行；`>2` 个 STA 仍拒绝，后续 `policy_mgr` 并发检查、MCC + 跳频检查全部照常生效。`profile.sh` 的 `DRIVER_PARAMS` 传入 `wonder_dual_sta=1`，因此单 STA 场景完全不触发该门禁，双 WLAN 场景可正常建立 AWDL，无需用户关闭「双 WLAN 加速」。
 
-### `CRASH_GUARD`、首次单次测试（`arm`）与成功后默认启用
+### `CRASH_GUARD`、首次自动启用（`arm`）与成功后默认启用
 
-- 安装后**默认休眠**，正常使用原厂 Wi-Fi、原厂互传不受影响。
-- 首次测试一次需手动执行：`su -c "touch /data/adb/modules/miairdrop/arm" && reboot`。
-- **首次完整成功（写入 `state/last_success`）后，后续每次开机默认自动启用 MiAirDrop，无需再手动 `arm`**（`AUTO_ENABLE_AFTER_SUCCESS=1`，可在 `$MODDIR/custom.conf` 中设为 `0` 恢复纯单次语义）。想长期回原厂 Wi-Fi 时，在 KernelSU 中停用/卸载模块，或 `touch /data/adb/modules/miairdrop/disable`；删除 `state/last_success` 可清除默认启用记录。
+- 正式包在安装阶段由 `customize.sh` 自动写入一次性 `arm` 标记，安装完成后直接重启即可自动启用 MiAirDrop，**无需手动执行 `su`**；安装日志不再提示手动输入 `su`。
+- **首次完整成功（写入 `state/last_success`）后，后续每次开机默认自动启用 MiAirDrop，无需再 `arm`**（`AUTO_ENABLE_AFTER_SUCCESS=1`，可在 `$MODDIR/custom.conf` 中设为 `0` 恢复纯单次语义）。想长期回原厂 Wi-Fi 时，在 KernelSU 中停用/卸载模块，或 `touch /data/adb/modules/miairdrop/disable`；删除 `state/last_success` 可清除默认启用记录。
 - `post-fs-data.sh` 仅在存在 `arm`（或 `state/last_success` 且默认启用开启）且不存在遗留 `state/attempted` 时写入 `state/attempted=<boot_id>`。
 - 若激活途中发生内核崩溃 / 断电 / 硬重启，下一次开机 `post-fs-data.sh` 检测到遗留 `attempted` 会立即触发 **`CRASH_GUARD`**：自动写入 `disable`、清除 `arm` 和 `attempted`，使模块彻底停用，保证系统进入原厂 Wi-Fi，不会反复重启循环。
 - 若控制器正常报错（非硬崩溃），`fail()` 会：
@@ -66,9 +74,9 @@ S24 官方固件 amss20.bin（S928BXXU6EZIF，SHA-256 37d409044902fb5e…）+ �
 
 ## 2. 兼容未来小米 App 更新的具体约束
 
-1. `kernel/wonder/` 中的小米契约文件（`wondertap.c`、`wondertap_abi.h`、`nl80211_ven_cmd.c`、`xiaomi_contract.h`、`wonder_ven_cmd.h` 等）与上游逐字节一致；`main.c` 只把 provider 获取改为读取 S24 导出的 `qca_s23_wonder_priv`；`mac80211.c`/`debugfs.c` 仅有 `LINUX_VERSION_CODE` 保护的 5.15 机械 API 回移。
-2. `xos_bridge/`、`lsposed/` 与上游 **0 差异**（已用 `diff -rq` 验证）；`xos_engine/` 仅有两处 5.15 平台适配：`android/io.c` 的 `open_tun()` 中关闭 `xos0` 的 IPv6 DAD，以及 `android/hopping.c` 的 `find_wifi_iface()` / `conflicts()` 以支持热点和异频 STA 下的信道跳频，其余与上游一致。
-3. S24 官方 provider 逻辑默认与上游一致；`kernel/ishtar/provider/apply-ishtar.sh` 额外注入的差异只有：`ishtar_cnss_compat.h`（外部兼容头）、导出 `qca_s23_wonder_priv` 交接变量、可选模块参数 `wonder_dual_sta`（默认 `0`，不传参时行为与 S24 原版等价；仅为双 WLAN 兼容放宽“恰好两个非 MLO STA”门禁），以及 `PM_PASSTHRU_MODE && pcl == PM_MAX_PCL_TYPE` 时 PCL 回退为 `PM_NONE`（SAP + Wonder tap 共存）。
+1. `kernel/wonder/` 中的小米契约文件（`wondertap.c`、`wondertap_abi.h`、`nl80211_ven_cmd.c`、`xiaomi_contract.h`、`wonder_ven_cmd.h` 等）与上游逐字节一致；仅 `wondertap_internal.h` 按上游 wxx `878154c` 将 `WONDERTAP_RA_MAX_MCS` 由 7 改为 9；`main.c` 只把 provider 获取改为读取 S24 导出的 `qca_s23_wonder_priv`；`mac80211.c`/`debugfs.c` 仅有 `LINUX_VERSION_CODE` 保护的 5.15 机械 API 回移。
+2. `lsposed/` 与上游 **0 差异**（已用 `diff -rq` 验证）；`xos_bridge/` 仅在 `session.cpp` 增加 native start 失败后的自动 stop/stopped/finish_stop 清理并回到 `Idle`（未确认清理仍 `Quarantined`），Binder 接口与协议不变；`xos_engine/` 本地适配：`android/io.c` 的 `open_tun()` 中关闭 `xos0` 的 IPv6 DAD、`android/hopping.c` 的 `find_wifi_iface()` / `conflicts()` 以支持热点和异频 STA 下的信道跳频并在 Wi-Fi 启用后等待 STA 关联、`android/engine.c` 对 provider 的 `-EBUSY`/`-EINVAL`/`-EAGAIN` 启动拒绝最多重试 2 次、以及按 wxx `878154c` 移植的 5 GHz 默认 VHT80 NSS2 MCS9 速率掩码与 `debug.miairdrop.xos_mcs/preamble/gi`（`wonder_nl.c` 新增 `wnl_set_tx_rate_mask`），其余与上游一致。
+3. S24 官方 provider 逻辑默认与上游一致；`kernel/ishtar/provider/apply-ishtar.sh` 额外注入的差异只有：`ishtar_cnss_compat.h`（外部兼容头）、导出 `qca_s23_wonder_priv` 交接变量、可选模块参数 `wonder_dual_sta`（默认 `0`，不传参时行为与 S24 原版等价；仅为双 WLAN 兼容放宽“恰好两个非 MLO STA”门禁）、`PM_PASSTHRU_MODE && pcl == PM_MAX_PCL_TYPE` 时 PCL 回退为 `PM_NONE`（SAP + Wonder tap 共存），以及按 wxx `878154c`/6.6 `wonder-peer-ast.patch` 移植的 `wonder_ast_override`（默认 `Y`）/`wonder_ast_overrides` 远端 peer AST 发送与 `dp_peer_find_add_id()` AST 先于 peer_id 发布顺序、`wonder_rate_adaptation`（默认 `N` = 固定 VHT MCS9，`Y` = 固件 RA）分支。
 4. 版本检查**只设下限** `MISHARE_MIN_VERSION_CODE=50404`（小米互传 5.4.4），永不设上限；未来小米升级 App 后只要最低版本满足即可继续使用。
 5. 集中配置位于 `config.sh`（模板 `module/config.sh.in`）与 `$MODDIR/custom.conf`（可选覆盖文件，模块覆盖安装不会覆盖 `custom.conf`）：
    - `PACKAGE`（默认 `com.miui.mishare.connectivity`）
@@ -79,19 +87,19 @@ S24 官方固件 amss20.bin（S928BXXU6EZIF，SHA-256 37d409044902fb5e…）+ �
    - `MHIFIX_ENABLE`（默认 `1`）
    - `AUTO_ENABLE_AFTER_SUCCESS`（默认 `1`：首次成功写入 `state/last_success` 后，后续开机默认自动启用；设为 `0` 恢复每次必须手动 `arm`）
    - `WONDER_PARAMS`（默认 `runtime_stage=2 tx_enabled=1 physical_name=wondertap0`）
-   - `DRIVER_PARAMS` / `DRIVER_PARAM_CHECK`（默认 `prealloc_disabled=1 qdf_log_dump_at_kernel_enable=1 wonder_dual_sta=1`，加载后校验 `prealloc_disabled=Y`；`wonder_dual_sta=1` 用于双 WLAN 兼容，单 STA 场景不触发相关门禁）
+   - `DRIVER_PARAMS` / `DRIVER_PARAM_CHECK`（默认 `prealloc_disabled=1 qdf_log_dump_at_kernel_enable=1 wonder_dual_sta=1`，加载后校验 `prealloc_disabled=Y`；`wonder_dual_sta=1` 用于双 WLAN 兼容，单 STA 场景不触发相关门禁；另暴露 `/sys/module/kiwi_v2/parameters/wonder_ast_override`（默认 `Y`）、只读计数 `wonder_ast_overrides`、`wonder_rate_adaptation`（默认 `N` = 固定 VHT MCS9，`Y` = 固件 RA 最高 MCS9））
    - `FW_OVERRIDE_FW_DIR` / `FW_OVERRIDE_SHA256`（可选，临时切换固件目录）
 
 ## 3. 已产出的构建文件
 
 | 产物 | 位置 | 说明 |
 | --- | --- | --- |
-| KernelSU 模块 ZIP | `out/MiAirDrop-2026.12.28.2.zip` | **发布版**。已通过 `tools/verify.py` 完整校验并在 ishtar 真机验证：首次 `arm` 单次测试到达 `READY`，成功后重启默认自动启用；单 STA 与「双 WLAN 加速」STA+STA（`wlan0` 5 GHz + `wlan1` 2.4 GHz）均验证通过；被动接收（开关=所有人、无需手动分享）下 `AirDropServer` 绑定 `xos0`、`_airdrop._tcp` mDNS 注册成功且 Mac 通过 AWDL 完成 `POST /Discover`（2026-12-25）；热点场景（2.4GHz、5GHz 5745/5765MHz、Wi-Fi 开启未连接及普通 5GHz STA 5200MHz）均验证通过（2026-12-28），SHA-256 `b4b3ec7cf90af1af319c705fb76c9448db811e2728ab6869a987eae074d1e327` |
-| S24 WLAN provider | `out/kmods/qca_cld3_kiwi_v2.ko` | 内部名 `kiwi_v2`，约 28 MB（已 `llvm-strip --strip-debug`），依赖 `cnss2,ipa_fmwk,cfg80211,cnss_prealloc,cnss_nl,cnss_utils`；含 `wonder_dual_sta` 可选参数与 SAP+PASSTHRU PCL 回退适配，SHA-256 `dbc226c96a1565f2f3f48e560ce9a05eaa790fe002022b47d9df6a46e35f6c32` |
-| Wonder 消费者 | `out/kmods/wonder.ko` | 内部名 `wonder`，依赖 `cfg80211,mac80211,kiwi_v2`，SHA-256 `58e56a9c1a9c8830c30c6fe1f2a4697ee69469b8c58f63959c550627a6c746ba` |
+| KernelSU 模块 ZIP | `out/MiAirDrop-2026.12.29.3.zip` | **发布版**（模块名 `MiAirDrop - Kernel5.15`，作者 `Simprole`）。在 `2026.12.29.2` 基础上修复 Wi-Fi 自动启用时 XOS 启动竞态：`hopping.c` 等待 STA 关联落定后再决定跳频、`engine.c` 对 provider 关联中/MCC 的瞬时拒绝做有限重试、`xos_bridge/session.cpp` 在 native start 失败后自动清理回 `Idle` 而非永久 quarantine；三个 `.ko` 与 LSPosed 模块不变。已通过 `tools/build.py --test-only`、`tools/verify.py` 并在 ishtar 真机复现验证：自动开启 Wi-Fi 路径达到 `RUNNING channel=149 evloop=up` 且 `hopping=0 (on)`、`wonder0`/`xos0`、`AirDropServer` 与 mDNS 正常，最坏时序日志出现 `waiting for Wi-Fi association before AWDL start` → `Wi-Fi 2462 MHz ready for AWDL start`。SHA-256 `c19f6f51a48909c42b933c4a3f0aa00319dce33ef2cfe2d190b31901965da5fa` |
+| S24 WLAN provider | `out/kmods/qca_cld3_kiwi_v2.ko` | 内部名 `kiwi_v2`，约 28 MB（已 `llvm-strip --strip-debug`），依赖 `cnss2,ipa_fmwk,cfg80211,cnss_prealloc,cnss_nl,cnss_utils`；含 `wonder_dual_sta`、`wonder_ast_override`/`wonder_ast_overrides`、`wonder_rate_adaptation` 参数与 SAP+PASSTHRU PCL 回退、peer AST 顺序修复，SHA-256 `f4ef47709ccc0f9733d0895ea888ee93f1fe7259f437023b2d4e12fe539e0575` |
+| Wonder 消费者 | `out/kmods/wonder.ko` | 内部名 `wonder`，依赖 `cfg80211,mac80211,kiwi_v2`，`WONDERTAP_RA_MAX_MCS` 已按 wxx `878154c` 改为 9，SHA-256 `0283f4d8dd732b1bc9ce57c09868880e727dd74cb0c5cee064aa0aaef0700940` |
 | `cnss2` `fw_mem` 释放 | `out/kmods/mhifix.ko` | 内部名 `mhifix`，依赖 `cnss2`；一次性运行后返回 `-EAGAIN`（设计如此，脚本以 dmesg 标记 `MIAIRDROP_MHIFIX_OK mode=report/freed` 判成功），SHA-256 `8ff1f963bbacd87945529527fbf038624684038a5dd569b9995c0f11c7d3e895` |
 
-> 发布说明与真机验证记录见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。`2026.12.28.2` 在 `2026.12.25.1` 基础上增加了热点/异频 Wi-Fi 修复（provider PCL 回退 + `xos_engine` 信道跳频扫描所有 `wlan*`）；旧版本 `2026.12.25.1`（无热点修复）与测试包 `2026.12.24.2` 不用于发布。
+> 发布说明与真机验证记录见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。`2026.12.29.3` 在 `2026.12.29.2` 基础上修复了 Wi-Fi 自动启用导致 XOS 启动失败并永久 quarantine 的竞态（Mac/小米互相发现不到）；`2026.12.29.2` 在 `2026.12.28.2` 基础上增加了 wxx AST/速率掩码移植（`wonder_ast_override`、`wonder_rate_adaptation`、peer AST 顺序修复、Wonder `WONDERTAP_RA_MAX_MCS=9`、engine 速率掩码/调试属性）、模块名 `MiAirDrop - Kernel5.15` / 作者 `Simprole`，以及安装阶段自动授权首次启用（安装日志不再提示手动 `su`）；旧版本 `2026.12.29.2`、`2026.12.29.1`、`2026.12.28.2`、`2026.12.25.1` 与测试包 `2026.12.24.2` 不用于发布。
 
 三个 `.ko` 均使用与本机内核 `5.15.197-android13-8-00017-g6a42d5ffa908-ab15936251` 完全相同的 clang `r450784e`（build 8508608）编译（LTO/CFI/MODVERSIONS 开启），针对从 `boot.img` 提取的 kallsyms + GKI `abi_gki_aarch64.xml` + 原厂模块导出符号组成的 **10,793 项严格 `Module.symvers`** 校验：**导入符号 0 缺失、0 CRC 不匹配**（provider 537 项、wonder 101 项、mhifix 17 项）。
 
@@ -119,10 +127,10 @@ python3 -B tools/build.py --test-only
 python3 -B tools/build.py \
   --kmods "$PWD/out/kmods" \
   --blobs /Users/cui0v0/Documents/编程/MiAirDrop-5.15/MiAirDrop-2026.12.21.8/firmware
-python3 -B tools/verify.py out/MiAirDrop-2026.12.28.2.zip
+python3 -B tools/verify.py out/MiAirDrop-2026.12.29.3.zip
 ```
 
-固件默认直接复用 K70 Pro 适配目录中的 `37d409044902fb5e/kiwi/amss20.bin`（其它 `--blobs` 目录布局见 [blobs/README.md](blobs/README.md)）。`build.py` 会用 NDK 从本仓库源码交叉编译 `bin/xos_bridge`（`xos_bridge/` 上游 0 修改，`xos_engine/` 仅含上述 `xos0` IPv6 DAD 与信道跳频适配）。如果 NDK 不在默认 SDK 目录，可加 `--ndk /path/to/ndk`。
+固件默认直接复用 K70 Pro 适配目录中的 `37d409044902fb5e/kiwi/amss20.bin`（其它 `--blobs` 目录布局见 [blobs/README.md](blobs/README.md)）。`build.py` 会用 NDK 从本仓库源码交叉编译 `bin/xos_bridge`（`xos_bridge/` 含失败启动自动清理恢复（`session.cpp`），`xos_engine/` 含上述 `xos0` IPv6 DAD、信道跳频与 wxx 速率掩码/调试属性适配）。如果 NDK 不在默认 SDK 目录，可加 `--ndk /path/to/ndk`。
 
 ### 4.3 LSPosed 组件（可选，沿用上游）
 
@@ -131,21 +139,13 @@ LSPosed 模块负责在「所有人」可见开关下自动触发/停止 AirDrop
 - 直接安装上游预编译 APK 即可（源码 0 修改）：例如上游 6.6 README 引用的 [MiAirDrop-5GHz-LSPosed-1.0.0.apk](https://github.com/wxxsfxyzm/MiAirDrop/releases/download/2026.12.04.13/MiAirDrop-5GHz-LSPosed-1.0.0.apk)，或 [wxxsfxyzm/MiAirDrop Releases](https://github.com/wxxsfxyzm/MiAirDrop/releases) 中的最新版本。
 - 或使用本仓库 `lsposed/` 自行构建（`./gradlew :app:assembleRelease`）：`minSdk=35`，本机当前 Android 17（SDK 37）满足要求；在 LSPosed 管理器中启用后按模块说明勾选作用域并重启或强停目标 App 生效。
 
-## 5. 安装与单次测试步骤
+## 5. 安装与启用验证步骤
 
 1. 确认已安装 **KernelSU**（支持运行时 `ksud sepolicy apply` 与模块脚本即可，**不要求 preinit**），当前内核版本为 `5.15.197-android13-8-00017-g6a42d5ffa908-ab15936251`（或符号 CRC 一致）。
 2. 确认小米互传 `versionCode >= 50404`（本机已核实 5.5.2 / `50502`）。
-3. 在 KernelSU 管理器中安装 `out/MiAirDrop-2026.12.28.2.zip`。安装脚本只检查平台（`kalama` + `kiwi_v2` + `ro.hardware=qcom`）、5.15 内核系列、小米互传最低版本和 `targetSdk`（动态生成 `sepolicy.rule`），并授予 `NETWORK_FACTORY` 权限；**安装后不自动启用，重启后仍是原厂 Wi-Fi**。
-4. 正常重启一次，确认系统与 Wi-Fi 一切正常。
-5. 开始**单次测试**（当前 adb 处于未连接状态，测试前请先连上手机以便取日志；也可以用 OTG/网络 adb）：
-
-   ```sh
-   adb devices
-   adb shell su -c "touch /data/adb/modules/miairdrop/arm"
-   adb reboot
-   ```
-
-6. 开机约 1–2 分钟后：
+3. 在 KernelSU 管理器中安装 `out/MiAirDrop-2026.12.29.3.zip`。安装脚本只检查平台（`kalama` + `kiwi_v2` + `ro.hardware=qcom`）、5.15 内核系列、小米互传最低版本和 `targetSdk`（动态生成 `sepolicy.rule`），并授予 `NETWORK_FACTORY` 权限；**安装阶段自动写入一次性 `arm`，重启后会自动启用（异常自动停用并回退原厂 Wi-Fi），无需手动 `su`**。
+4. 正常重启一次，等待约 1–2 分钟完成自动启用。
+5. 开机后查看：
    - 在 KernelSU 模块列表查看模块描述（`ksud module config set --temp override.description` 会实时刷新为当前阶段）；
    - 打开「小米互传 → 与 Apple 设备互传」，用 iPhone / Mac 搜索并互传测试；
    - 或读取状态：
@@ -154,7 +154,7 @@ LSPosed 模块负责在「所有人」可见开关下自动触发/停止 AirDrop
      adb shell su -c "cat /data/adb/modules/miairdrop/state/checkpoint; ls /data/adb/modules/miairdrop/state"
      ```
 
-7. 成功标志：`state/last_success` 存在、`arm` 与 `state/attempted` 已被自动清除，Binder 服务可查：
+6. 成功标志：`state/last_success` 存在、`arm` 与 `state/attempted` 已被自动清除，Binder 服务可查：
 
    ```sh
    adb shell su -c "service check com.domestic.xoscomm.IDomesticXOsComm/default"
@@ -162,7 +162,7 @@ LSPosed 模块负责在「所有人」可见开关下自动触发/停止 AirDrop
 
    此后每次正常重启（无需 `arm`）都会默认自动启用 MiAirDrop；想临时/长期回原厂 Wi-Fi，可 `touch /data/adb/modules/miairdrop/disable` 或在 KernelSU 中停用模块并重启。
 
-8. 若发生意外重启 / `CRASH_GUARD` 或启动失败：
+7. 若发生意外重启 / `CRASH_GUARD` 或启动失败：
    - 模块会自动停用（存在 `disable` 文件），下次开机会回到原厂驱动和原厂固件路径（受控失败本次内即尝试恢复原厂驱动）；
    - 把以下文件拉下来用于诊断（adb 连接时）：
 
@@ -177,7 +177,7 @@ LSPosed 模块负责在「所有人」可见开关下自动触发/停止 AirDrop
 
 - `module/profile.sh`：ishtar 硬件 / 固件 / vermagic 档案。
 - `module/config.sh.in`：集中配置块与平台检查函数。
-- `kernel/wonder/`：上游 Wonder 消费者（小米契约文件 0 修改）。
+- `kernel/wonder/`：上游 Wonder 消费者（小米契约文件除 `wondertap_internal.h` 的 `WONDERTAP_RA_MAX_MCS` 7→9 外 0 修改）。
 - `kernel/ishtar/provider/`：S24 provider 的 5.15 `cnss2` 外部兼容头、补丁脚本 `apply-ishtar.sh`、macOS `elf.h` 兼容头。
 - `kernel/ishtar/mhifix/`：ishtar 专用 `cnss2` `fw_mem` 释放模块。
 - `tools/build_ishtar_kmods.py` / `tools/build-ishtar-kmods.sh`：macOS 原生可复现内核模块构建。
