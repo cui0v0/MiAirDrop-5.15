@@ -4,26 +4,19 @@
 
 ## 1. 认准唯一正确的 Git 仓库目录
 
-**唯一应该 commit / push 的目录：**
+**唯一应该 commit / push 的目录：本文件所在目录（内层仓库根目录，通常名为 `miairdrop-5.15/`）。**
 
-```text
-/Users/cui0v0/Documents/编程/MiAirDrop-5.15/miairdrop-5.15
-```
+> 下文用 `<父目录>` 指代存放本仓库的上一级目录；不要写死本机绝对路径或用户名。
 
 它本身就是一个独立 Git 仓库：
 
-- `git rev-parse --show-toplevel` 必须输出 `.../MiAirDrop-5.15/miairdrop-5.15`
-- `origin`：`https://github.com/cui0v0/MiAirDrop-5.15.git`
-- 发布分支：`main`
+- 在本文件所在目录执行 `git rev-parse --show-toplevel`，输出的最后一级必须是 `miairdrop-5.15`（而不是 `<父目录>`）
+- `origin`、发布分支用 `git remote -v` / `git branch` 确认（本仓库对应 GitHub 的 `MiAirDrop-5.15`，发布分支 `main`）
 - 历史提交/标签：`2026.12.25.1`、`2026.12.28.2`、`2026.12.29.3`
 
-**不要在上层目录操作 Git：**
+**不要在上层目录 `<父目录>` 操作 Git：**
 
-```text
-/Users/cui0v0/Documents/编程/MiAirDrop-5.15
-```
-
-上层目录也有一个 `.git`（历史上误建的本地 `master` 空分支，暂存过 497 个文件，包含 `MiAirDrop-2026.12.21.8/`、`miairdrop-blobs/`、`ref-*` 等大参考资料），它**不是**发布仓库，**不要在上层 commit 或 push**。下面的同级目录都属于参考资料/构建输入，不属于发布仓库：
+上层目录也可能有一个 `.git`（历史上误建的本地 `master` 空分支，曾暂存大量文件，包含 `MiAirDrop-2026.12.21.8/`、`miairdrop-blobs/`、`ref-*` 等大参考资料），它**不是**发布仓库，**不要在上层 commit 或 push**。下面的同级目录都属于参考资料/构建输入，不属于发布仓库：
 
 - `miairdrop-blobs/`、`miairdrop-abi/`、`miairdrop-driver/`
 - `ref-KernelSU/`、`ref-Xiaomi-fuxi/`、`ref-houji-airdrop/`、`ref-s23-ultra-tweaks/`
@@ -35,7 +28,7 @@
 检查方法：
 
 ```sh
-cd /Users/cui0v0/Documents/编程/MiAirDrop-5.15/miairdrop-5.15
+# 在本文件所在目录执行
 git rev-parse --show-toplevel
 git remote -v
 git status --short
@@ -87,8 +80,7 @@ git rebase origin/main
 ## 4. 构建与验证（在内层仓库执行）
 
 ```sh
-cd /Users/cui0v0/Documents/编程/MiAirDrop-5.15/miairdrop-5.15
-
+# 在本文件所在目录执行
 python3 -B tools/build.py --test-only
 
 python3 -B tools/build.py \
@@ -131,6 +123,7 @@ Release 约定（与已有 `2026.12.25.1` / `2026.12.28.2` 一致）：
 
 ### 认证说明（2026-12-29 实测）
 
+- `<owner>` 从当前目录 `git remote -v` 输出中读取（不写死在文档里）。
 - `git push` 可以直接使用 macOS keychain 中保存的凭证（`credential.helper=osxkeychain`）。
 - `gh` CLI 可能未登录；用 `git credential fill` 取出的 token 可能没有 `read:org` scope，导致 `gh auth login --with-token` 报 `missing required scope 'read:org'`。
 - 因此可以用 GitHub REST API，并把 token 通过 stdin 交给 `curl -K -`，**不要把 token 打印到终端或写入仓库**：
@@ -145,7 +138,7 @@ printf 'protocol=https\nhost=github.com\n\n' \
       -H 'Accept: application/vnd.github+json' \
       -H 'Content-Type: application/json' \
       --data-binary @/tmp/release_payload.json \
-      https://api.github.com/repos/cui0v0/MiAirDrop-5.15/releases
+      https://api.github.com/repos/<owner>/MiAirDrop-5.15/releases
 
 # 上传资产（假设 Release ID 为 <release_id>）
 printf 'protocol=https\nhost=github.com\n\n' \
@@ -156,7 +149,7 @@ printf 'protocol=https\nhost=github.com\n\n' \
       -H 'Accept: application/vnd.github+json' \
       -H 'Content-Type: application/zip' \
       --data-binary @out/MiAirDrop-<version>.zip \
-      'https://uploads.github.com/repos/cui0v0/MiAirDrop-5.15/releases/<release_id>/assets?name=MiAirDrop-<version>.zip'
+      'https://uploads.github.com/repos/<owner>/MiAirDrop-5.15/releases/<release_id>/assets?name=MiAirDrop-<version>.zip'
 ```
 
 也可以直接在 GitHub 网页创建同样的 Tag/Title，并上传 ZIP；关键是 tag、title、资产文件名和 SHA-256 对应。
@@ -164,7 +157,7 @@ printf 'protocol=https\nhost=github.com\n\n' \
 ### 发包后校验
 
 ```sh
-curl -sS https://api.github.com/repos/cui0v0/MiAirDrop-5.15/releases/tags/<version>
+curl -sS https://api.github.com/repos/<owner>/MiAirDrop-5.15/releases/tags/<version>
 # 确认 tag_name、name、assets[].name / size / state == uploaded
 shasum -a 256 out/MiAirDrop-<version>.zip
 ```
